@@ -70,12 +70,16 @@ const features = [
 ]
 
 async function loadStats() {
-  await subjectsStore.load()
-  const [w, totalQ] = await Promise.all([wrongBookRepo.listAll(), questionsRepo.countAll()])
+  // 同步可能已在库里增删科目，须强制重查（load 短路只服务于无变更的重复调用）
+  await subjectsStore.load(true)
+  const [wrongCount, totalQ] = await Promise.all([
+    wrongBookRepo.countPendingAll(),
+    questionsRepo.countAll(),
+  ])
   stats.value = {
     subjects: subjectsStore.list.length,
     questions: totalQ,
-    wrong: w.length,
+    wrong: wrongCount,
   }
 }
 
@@ -102,7 +106,8 @@ function refreshWhenVisible() {
 }
 
 onMounted(() => {
-  void loadStats()
+  // 只注册监听；首次加载由 onActivated 触发（keep-alive 下 onMounted 与 onActivated
+  // 首次挂载都会触发，两处都调 loadStats 会重复执行整套统计）
   window.addEventListener('focus', loadStats)
   window.addEventListener('visibilitychange', refreshWhenVisible)
   window.addEventListener('quizbox:data-changed', loadStats)
@@ -153,7 +158,10 @@ onBeforeUnmount(() => {
           v-for="f in features"
           :key="f.route"
           class="feature card card--clickable"
+          role="button"
+          tabindex="0"
           @click="router.push({ name: f.route })"
+          @keydown.enter="router.push({ name: f.route })"
         >
           <div class="feature__icon">
             <van-icon :name="f.icon" size="22" />

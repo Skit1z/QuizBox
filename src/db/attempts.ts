@@ -1,4 +1,3 @@
-import Dexie from 'dexie'
 import { db, uid } from '@/db'
 import type { Attempt, AttemptMode } from '@/types'
 
@@ -28,7 +27,7 @@ export const attemptsRepo = {
     }
     await db.attempts.put(a)
     // 写入后裁剪：每题保留最近 N 条，删最旧的（不阻塞答题流程）
-    void pruneAttempts(input.questionId)
+    void pruneAttempts(input.questionId, a.id)
     return a
   },
 
@@ -40,18 +39,23 @@ export const attemptsRepo = {
   },
 }
 
-/** 裁剪指定题目的答题记录，保留最近 MAX_ATTEMPTS_PER_QUESTION 条 */
-async function pruneAttempts(questionId: string): Promise<void> {
+/**
+ * 裁剪指定题目的答题记录，保留最近 MAX_ATTEMPTS_PER_QUESTION 条。
+ * 排除本次刚写入的记录：同毫秒时间戳次序不可靠（随机主键决定），
+ * 直接按索引删最旧可能把刚写的那条删掉。
+ */
+async function pruneAttempts(questionId: string, excludeId?: string): Promise<void> {
   try {
-    const count = await db.attempts.where('questionId').equals(questionId).count()
-    if (count <= MAX_ATTEMPTS_PER_QUESTION) return
-    // 复合索引先按时间升序排列，超出上限时只删除最旧记录。
-    const excess = count - MAX_ATTEMPTS_PER_QUESTION
-    await db.attempts
-      .where('[questionId+createdAt]')
-      .between([questionId, Dexie.minKey], [questionId, Dexie.maxKey])
-      .limit(excess)
-      .delete()
+    const rows = await db.attempts.where('questionId').equals(questionId).toArray()
+    if (rows.length <= MAX_ATTEMPTS_PER_QUESTION) return
+    const excess = rows.length - MAX_ATTEMPTS_PER_QUESTION
+    const victims = rows
+      .filter((r) => r.id !== excludeId)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      .slice(0, excess)
+    if (victims.length) {
+      await db.attempts.bulkDelete(victims.map((r) => r.id))
+    }
   } catch {
     // 裁剪失败不影响答题
   }

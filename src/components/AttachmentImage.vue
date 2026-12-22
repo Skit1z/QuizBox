@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
-import { db } from '@/db'
+import { attachmentsRepo } from '@/db/attachments'
 
 const props = defineProps<{
   hash: string
@@ -10,6 +10,8 @@ const emit = defineEmits<{ preview: [url: string] }>()
 
 const url = ref<string | null>(null)
 const loading = ref(true)
+/** 加载序号：hash 快速变化时丢弃过期响应，防止旧图覆盖新图、objectURL 引用丢失泄漏 */
+let loadSeq = 0
 
 function release() {
   if (url.value) {
@@ -19,20 +21,27 @@ function release() {
 }
 
 async function load() {
-  release()
+  const seq = ++loadSeq
   loading.value = true
-  // 附件仅从本地 IndexedDB 读取（WebDAV 远端拉取已随 WebDAV 同步一并移除）
-  const att = await db.attachments.get(props.hash)
-  const blob = att?.blob || null
-  if (blob) {
-    url.value = URL.createObjectURL(blob)
+  try {
+    // 附件仅从本地 IndexedDB 读取（WebDAV 远端拉取已随 WebDAV 同步一并移除）
+    const att = await attachmentsRepo.get(props.hash)
+    if (seq !== loadSeq) return
+    release()
+    url.value = att?.blob ? URL.createObjectURL(att.blob) : null
+  } catch {
+    if (seq === loadSeq) url.value = null
+  } finally {
+    if (seq === loadSeq) loading.value = false
   }
-  loading.value = false
 }
 
 onMounted(load)
 watch(() => props.hash, load)
-onBeforeUnmount(release)
+onBeforeUnmount(() => {
+  loadSeq++
+  release()
+})
 </script>
 
 <template>
@@ -45,14 +54,14 @@ onBeforeUnmount(release)
 
 <style scoped>
 .att-img {
-  margin: 8px 0;
+  margin: var(--sp-2) 0;
   min-height: 40px;
   display: flex;
   justify-content: center;
 }
 .att-img img {
   max-width: 100%;
-  border-radius: 8px;
+  border-radius: var(--r-md);
   cursor: pointer;
 }
 </style>

@@ -244,6 +244,18 @@ export function parseWithRulesHybrid(text: string, profile?: RuleProfile): Hybri
 }
 
 function safeRegExp(src: string, flags: string): RegExp | null {
+  // 复杂度约束：AI 供应商返回的正则要对全文逐行执行，灾难性回溯模式
+  // （嵌套量词 / 贪婪 .* 组合）可在评分门槛生效前把页面挂死（同步执行无超时）。
+  // 超长或命中高危形态直接拒绝，回退默认 profile。
+  if (src.length > 200) return null
+  const UNSAFE_PATTERNS = [
+    /\(\.\*\)\*?[*+]/, // (.*)* / (.*)+
+    /\(\.\+\)[*+]/, // (.+)+
+    /\.\*[^/]*\.\*/, // 一行内两个 .*（跨行贪婪组合）
+    /(\([^)]*\)[*+]){2,}/, // 两个以上分组量词
+    /\([^)]*[*+]\)[*+]/, // 分组内已带量词再整体量词
+  ]
+  if (UNSAFE_PATTERNS.some((re) => re.test(src))) return null
   try {
     return new RegExp(src, flags)
   } catch {
@@ -251,9 +263,9 @@ function safeRegExp(src: string, flags: string): RegExp | null {
   }
 }
 
-/** 正则是否含普通捕获组（题号正则必须能捕获题号） */
+/** 正则是否含普通捕获组（题号正则必须能捕获题号；转义的 \( 不计） */
 function hasCaptureGroup(re: RegExp): boolean {
-  return /\((?!\?)/.test(re.source)
+  return /(?<!\\)\((?!\?)/.test(re.source)
 }
 
 /** 裁掉选项正则末尾用于捕获正文的 (.*)/(.*)$，使其只匹配选项前缀，

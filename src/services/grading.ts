@@ -25,7 +25,10 @@ export function gradeObjective(
 
   if (type === 'single' || type === 'judge') {
     const u = Array.isArray(userAnswer) ? userAnswer[0] : userAnswer
-    return { isCorrect: normalize(u) === normalize(std as string), auto: true }
+    // 畸形标准答案（数组/非字符串）走与 multiple/fill 相同的 toArray 收敛，
+    // 否则 normalize(std as string) 对数组 .trim 会直接抛 TypeError 崩掉判分。
+    const stdFirst = toArray(std)[0] ?? ''
+    return { isCorrect: normalize(String(u ?? '')) === normalize(String(stdFirst)), auto: true }
   }
 
   if (type === 'multiple') {

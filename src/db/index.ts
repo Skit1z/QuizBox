@@ -85,6 +85,20 @@ export class QADatabase extends Dexie {
     this.version(7).stores({
       docsCache: 'id, cachedAt',
     })
+
+    // version 8：deletedAt null → 0 归一化（v1 存量数据）。
+    // 此前多条查询路径用 equals(0) 索引查旧数据：Dexie 不抛错、直接漏行，
+    // catch 兜底永不触发，老用户旧科目/题目静默消失。统一迁移后删除各处死兜底。
+    this.version(8).upgrade(async (tx) => {
+      for (const table of ['subjects', 'chapters', 'questions', 'wrongBook'] as const) {
+        await tx
+          .table(table)
+          .toCollection()
+          .modify((row: { deletedAt?: number | null }) => {
+            if (row.deletedAt == null) row.deletedAt = 0
+          })
+      }
+    })
   }
 }
 

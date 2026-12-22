@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import RichText from './RichText.vue'
 import AttachmentImage from './AttachmentImage.vue'
 import { QUESTION_TYPE_LABELS, type Question } from '@/types'
+import { formatAnswerValue } from '@/utils/format'
 
 const props = defineProps<{
   question: Question
@@ -21,28 +22,15 @@ const props = defineProps<{
 
 const typeLabel = computed(() => QUESTION_TYPE_LABELS[props.question.type])
 
-function formatAnswerValue(value: string | string[]): string {
-  if (props.question.type !== 'judge') {
-    return Array.isArray(value) ? value.join('、') : value
-  }
-  const display = (item: string) => {
-    const normalized = item.trim().toUpperCase()
-    if (normalized === 'T') return '正确'
-    if (normalized === 'F') return '错误'
-    return item
-  }
-  return Array.isArray(value) ? value.map(display).join('、') : display(value)
-}
-
 const answerText = computed(() => {
   const a = props.question.answer
-  return formatAnswerValue(a)
+  return formatAnswerValue(a, props.question.type)
 })
 
 const formattedUserAnswer = computed(() => {
   const u = props.userAnswer
   if (u == null) return ''
-  return formatAnswerValue(u)
+  return formatAnswerValue(u, props.question.type)
 })
 </script>
 

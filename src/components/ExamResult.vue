@@ -129,7 +129,7 @@ const wrongQuestions = computed(() =>
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  color: #fff;
+  color: var(--on-brand);
   box-shadow: var(--shadow-brand);
 }
 .score-num {
@@ -195,7 +195,7 @@ const wrongQuestions = computed(() =>
   margin-bottom: var(--sp-2);
 }
 .chip--danger {
-  background: rgba(245, 63, 63, 0.1);
+  background: rgba(var(--danger-rgb), 0.1);
   color: var(--danger);
 }
 .wrong-item__idx {

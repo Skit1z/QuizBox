@@ -125,7 +125,7 @@ const answeredCount = computed(() => cells.value.filter((c) => c.isAnswered).len
 .ac-cell--current {
   border-color: var(--brand);
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   box-shadow: var(--shadow-brand);
 }
 .ac-cell--answered {
@@ -135,12 +135,12 @@ const answeredCount = computed(() => cells.value.filter((c) => c.isAnswered).len
 }
 .ac-cell--correct {
   border-color: var(--success);
-  background: rgba(0, 180, 42, 0.1);
+  background: rgba(var(--success-rgb), 0.1);
   color: var(--success);
 }
 .ac-cell--wrong {
   border-color: var(--danger);
-  background: rgba(245, 63, 63, 0.1);
+  background: rgba(var(--danger-rgb), 0.1);
   color: var(--danger);
 }
 .answer-card__legend {
@@ -173,11 +173,11 @@ const answeredCount = computed(() => cells.value.filter((c) => c.isAnswered).len
 }
 .legend-dot--correct {
   border-color: var(--success);
-  background: rgba(0, 180, 42, 0.1);
+  background: rgba(var(--success-rgb), 0.1);
 }
 .legend-dot--wrong {
   border-color: var(--danger);
-  background: rgba(245, 63, 63, 0.1);
+  background: rgba(var(--danger-rgb), 0.1);
 }
 .legend-dot--unanswered {
   border-color: var(--border);

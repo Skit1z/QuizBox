@@ -68,11 +68,16 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/ImportView.vue'),
     meta: { title: '导入题库' },
   },
+  // 未知路径兜底回首页（此前渲染空白页且 tabbar 隐藏，用户无出口）
+  { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]
 
 const router = createRouter({
   history: createWebHistory(),
   routes,
+  // 前进/后退恢复滚动位置，新页面回顶部（此前返回列表总是回到顶部，
+  // 与 keep-alive 只保组件状态不保 window 滚动的实际行为一致起来）
+  scrollBehavior: (_to, _from, savedPosition) => savedPosition || { top: 0 },
 })
 
 router.afterEach((to) => {

@@ -9,24 +9,17 @@ export const useSubjectsStore = defineStore('subjects', {
     loaded: false,
   }),
   actions: {
-    async load() {
-      // deletedAt=0 表示未删除，用单字段索引查询并按 order 排序
-      let arr: Subject[]
-      try {
-        arr = await db.subjects
-          .where('deletedAt')
-          .equals(0 as any)
-          .sortBy('order')
-      } catch {
-        // 兜底：旧数据 deletedAt 可能为 null
-        const all = await db.subjects.toArray()
-        arr = all.filter((s) => !isDeleted(s.deletedAt)).sort((a, b) => a.order - b.order)
-      }
-      this.list = arr
+    /**
+     * 加载科目列表（deletedAt=0 表示未删除，null 存量已在 Dexie v8 归一化）。
+     * 已加载时直接短路：多个视图反复调用不再全量重查；确需刷新用 reload()。
+     */
+    async load(force = false) {
+      if (this.loaded && !force) return
+      this.list = await db.subjects.where('deletedAt').equals(0).sortBy('order')
       this.loaded = true
     },
     async reload() {
-      await this.load()
+      await this.load(true)
     },
     async create(name: string, color?: string) {
       const subject: Subject = {

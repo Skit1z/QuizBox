@@ -7,9 +7,13 @@
 //
 // 部署前需在 Vercel 项目里创建一个 Blob store（Storage → Blob → Create），
 // 它会自动注入 BLOB_READ_WRITE_TOKEN 环境变量。
-// 可选设置 BANK_KEY 作为共享密钥；未设置时同源网页可直接同步当前项目的 Blob。
+// 必须设置 BANK_KEY 作为共享密钥：未设置时服务端 fail-closed（503），
+// 因为 Vercel 函数是公网端点，curl 等非浏览器请求不受同源约束，
+// 「未设置即可同步」等于任何人可读写整个云端题库。
+// 可选设置 ADMIN_PWD_HASH（口令存储哈希）把管理员口令权威钉在服务端：
+// 设置后 meta 中不一致的 adminPwdHash 将被拒绝写入（403）。
 
-import { del, get, put } from '@vercel/blob'
+import { del, get, put, BlobNotFoundError } from '@vercel/blob'
 import type { IncomingMessage, ServerResponse } from 'http'
 
 interface VercelRequest extends IncomingMessage {
@@ -45,15 +49,17 @@ const BLOB_OPTS = {
 // ===== 通用 Blob 读写 =====
 
 async function readJson<T = any>(path: string): Promise<T | null> {
-  const blob = await get(path, { access: 'private' }).catch(() => null)
+  // 仅「文件不存在」视为空；网络/权限异常必须上抛，
+  // 否则清单损坏会被当成「未初始化」，客户端据此全量覆盖云端清单造成数据丢失。
+  const blob = await get(path, { access: 'private' }).catch((e: unknown) => {
+    if (e instanceof BlobNotFoundError) return null
+    throw e
+  })
   if (!blob?.stream) return null
   const text = await new Response(blob.stream).text()
   if (!text) return null
-  try {
-    return JSON.parse(text) as T
-  } catch {
-    return null
-  }
+  // JSON 损坏同样上抛，不静默当空（与 api/docs.ts 一致）。
+  return JSON.parse(text) as T
 }
 
 async function writeJson(path: string, body: string) {
@@ -138,10 +144,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return
   }
 
-  // 同源 Vercel Web/PWA 默认可直接同步；配置 BANK_KEY 后再额外校验共享密钥。
+  // BANK_KEY 必配且 fail-closed：未配置时拒绝一切读写（503），
+  // 已配置时 GET/PUT 均须携带 Bearer 密钥（含 meta 中的 adminPwdHash 不再对匿名者可见）。
   const key = process.env.BANK_KEY
+  if (!key) {
+    res
+      .status(503)
+      .json({ error: '服务端未配置 BANK_KEY，云端题库同步已禁用，请在 Vercel 环境变量中设置' })
+    return
+  }
   const auth = String(req.headers['authorization'] || '')
-  if (key && auth !== `Bearer ${key}`) {
+  if (auth !== `Bearer ${key}`) {
     res.status(401).json({ error: '未授权：密钥不匹配' })
     return
   }
@@ -155,7 +168,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     res.status(405).json({ error: 'method not allowed' })
   } catch (e: any) {
-    res.status(500).json({ error: e?.message || '云端题库存储错误' })
+    console.error('[bank] handler error', e)
+    // 500 只回通用文案：内部错误细节（路径/库报错）不应直出给客户端。
+    res.status(500).json({ error: '云端题库存储错误' })
   }
 }
 
@@ -232,9 +247,47 @@ async function handlePut(req: VercelRequest, res: VercelResponse) {
     return
   }
 
+  if (parsed.shards !== undefined && !Array.isArray(parsed.shards)) {
+    res.status(400).json({ error: 'shards 必须是数组' })
+    return
+  }
+  if (parsed.deletePaths !== undefined && !Array.isArray(parsed.deletePaths)) {
+    res.status(400).json({ error: 'deletePaths 必须是数组' })
+    return
+  }
   if (parsed.meta && (!isRecord(parsed.meta.subjects) || !isRecord(parsed.meta.chapters))) {
     res.status(400).json({ error: 'meta 结构不合法' })
     return
+  }
+  // 逐条校验 meta 记录：id 与键一致、updatedAt 为数值。
+  // 坏记录进云端会毒化所有设备（merge 抛错/被当作 LWW 永久胜者），必须在入库前拦截。
+  if (parsed.meta) {
+    for (const rec of [
+      ...Object.values(parsed.meta.subjects),
+      ...Object.values(parsed.meta.chapters),
+    ]) {
+      if (
+        !isRecord(rec) ||
+        typeof rec.id !== 'string' ||
+        typeof rec.updatedAt !== 'number' ||
+        (rec.deletedAt !== undefined && rec.deletedAt !== null && typeof rec.deletedAt !== 'number')
+      ) {
+        res.status(400).json({ error: 'meta 含不合法的记录（id/updatedAt 类型错误）' })
+        return
+      }
+    }
+    for (const [key, rec] of Object.entries(parsed.meta.subjects)) {
+      if (!isRecord(rec) || rec.id !== key) {
+        res.status(400).json({ error: `meta subject id 与键不一致：${key}` })
+        return
+      }
+    }
+    for (const [key, rec] of Object.entries(parsed.meta.chapters)) {
+      if (!isRecord(rec) || rec.id !== key) {
+        res.status(400).json({ error: `meta chapter id 与键不一致：${key}` })
+        return
+      }
+    }
   }
   for (const shard of parsed.shards || []) {
     const expectedPath = `quizbox/shard_sub_${shard.content?.subjectId}_${shard.content?.index}.json`
@@ -254,6 +307,24 @@ async function handlePut(req: VercelRequest, res: VercelResponse) {
       res.status(413).json({ error: `分片超过 250KB：${shard.path}` })
       return
     }
+    // 逐条校验题目记录：id 与键一致、subjectId 与分片一致、updatedAt/stem 类型正确。
+    for (const [qid, q] of Object.entries(shard.content.questions)) {
+      if (
+        !isRecord(q) ||
+        q.id !== qid ||
+        q.subjectId !== shard.content.subjectId ||
+        typeof q.updatedAt !== 'number' ||
+        typeof q.stem !== 'string'
+      ) {
+        res.status(400).json({ error: `分片含不合法的题目记录：${shard.path}` })
+        return
+      }
+    }
+  }
+  // deletePaths 逐项校验：非法项直接拒绝整请求，避免静默过滤却仍抬高版本号掩盖客户端 bug。
+  if (parsed.deletePaths?.some((p) => typeof p !== 'string' || !SHARD_PATH_RE.test(p))) {
+    res.status(400).json({ error: 'deletePaths 含非法路径' })
+    return
   }
 
   // ===== v2 增量推送 =====
@@ -301,6 +372,13 @@ async function handlePut(req: VercelRequest, res: VercelResponse) {
     if (!parsed.meta.adminPwdHash) {
       const existingMeta = await readJson<MetaShard>(META_PATH)
       if (existingMeta?.adminPwdHash) parsed.meta.adminPwdHash = existingMeta.adminPwdHash
+    }
+    // 服务端钉扎管理员口令哈希（可选环境变量 ADMIN_PWD_HASH）：
+    // 设置后任何与之不一致的哈希都拒绝写入，持 BANK_KEY 者也不能直接 PUT 改口令接管。
+    const pinnedAdminHash = process.env.ADMIN_PWD_HASH
+    if (pinnedAdminHash && parsed.meta.adminPwdHash !== pinnedAdminHash) {
+      res.status(403).json({ error: '管理员口令与服务端配置不一致，拒绝写入 meta' })
+      return
     }
     const metaBody = JSON.stringify(parsed.meta)
     const hash = await sha256(metaBody)
@@ -354,9 +432,11 @@ async function handlePut(req: VercelRequest, res: VercelResponse) {
   }
 
   // 4. 写入新 manifest（仅当有实际变更时；无变更则不写，省一次 put）
+  // 存在「有效变更」才算数：deletePaths 已保证全合法，shards/meta 非空即有变更。
   const hasChanges = !!parsed.meta || !!parsed.shards?.length || !!parsed.deletePaths?.length
   if (hasChanges) {
-    manifest.updatedAt = Date.now()
+    // 版本号单调递增：同毫秒两次写旧实现会得到相同 updatedAt 使乐观锁失效。
+    manifest.updatedAt = Math.max(Date.now(), (manifest.updatedAt || 0) + 1)
     manifest.shards = shardEntries.sort((a, b) =>
       a.subjectId < b.subjectId ? -1 : a.subjectId > b.subjectId ? 1 : a.index - b.index,
     )

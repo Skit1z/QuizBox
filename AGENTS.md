@@ -21,10 +21,10 @@
 | 层 | 技术 |
 |----|------|
 | 框架 | Vue 3.5（`<script setup lang="ts">`） |
-| 构建 | Vite 6 |
+|构建|Vite 8|
 | UI 库 | Vant 4（按需自动注册，见 `vite.config.ts` 的 `VantResolver`） |
 | 状态 | Pinia（Options 风格 store） |
-| 路由 | Vue Router 4 |
+|路由|Vue Router 5|
 | 存储 | Dexie 4（IndexedDB，`src/db/index.ts`） |
 | 桌面端 | Tauri 2（可选，`src-tauri/`） |
 | 部署 | Vercel（serverless functions 在 `api/`） |

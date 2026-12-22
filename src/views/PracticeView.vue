@@ -8,6 +8,7 @@ import { wrongBookRepo } from '@/db/wrongbook'
 import { examSessionsRepo } from '@/db/examSessions'
 import { attemptsRepo } from '@/db/attempts'
 import { shuffle } from '@/utils/shuffle'
+import { quotasFromAvailable, clampQuota } from '@/utils/quota'
 import QuizRunner from '@/components/QuizRunner.vue'
 import ExamResult from '@/components/ExamResult.vue'
 import ThemedSelect from '@/components/ThemedSelect.vue'
@@ -29,6 +30,8 @@ const loadingSession = ref(!!route.query.sessionId)
 
 const subjectId = ref((route.query.subjectId as string) || '')
 const subjectQuestions = ref<Question[]>([])
+/** 科目切换加载序号：快速切换时丢弃过期响应，防止用错科目的题组卷 */
+let loadSeq = 0
 const typeQuotas = ref<Partial<Record<QuestionType, number>>>({})
 const attemptedQuestionIds = ref<Set<string>>(new Set())
 const wrongQuestionIds = ref<Set<string>>(new Set())
@@ -96,8 +99,7 @@ function toggleType(t: QuestionType) {
 
 function setTypeQuota(type: QuestionType, value: number) {
   const available = typeStats.value.find((item) => item.type === type)?.available || 0
-  const next = Math.max(0, Math.min(available, Math.floor(Number(value)) || 0))
-  typeQuotas.value = { ...typeQuotas.value, [type]: next }
+  typeQuotas.value = { ...typeQuotas.value, [type]: clampQuota(available, value) }
 }
 
 function adjustTypeQuota(type: QuestionType, delta: number) {
@@ -105,11 +107,7 @@ function adjustTypeQuota(type: QuestionType, delta: number) {
 }
 
 function resetTypeQuotasToAvailable() {
-  const quotas: Partial<Record<QuestionType, number>> = {}
-  for (const item of typeStats.value) {
-    quotas[item.type] = item.available
-  }
-  typeQuotas.value = quotas
+  typeQuotas.value = quotasFromAvailable<QuestionType>(typeStats.value)
 }
 
 const selectedCount = computed(() =>
@@ -122,6 +120,7 @@ function applyScope(scope: 'all' | 'unseen' | 'done') {
 }
 
 async function loadSubjectQuestions(id: string) {
+  const seq = ++loadSeq
   if (!id || presetQuestionIds.value.length) {
     subjectQuestions.value = []
     typeQuotas.value = {}
@@ -129,11 +128,13 @@ async function loadSubjectQuestions(id: string) {
     wrongQuestionIds.value = new Set()
     return
   }
-  subjectQuestions.value = await questionsRepo.filter({ subjectId: id })
-  attemptedQuestionIds.value = await attemptsRepo.getAttemptedQuestionIds(
-    subjectQuestions.value.map((q) => q.id),
-  )
+  const loaded = await questionsRepo.filter({ subjectId: id })
+  if (seq !== loadSeq) return
+  subjectQuestions.value = loaded
+  attemptedQuestionIds.value = await attemptsRepo.getAttemptedQuestionIds(loaded.map((q) => q.id))
+  if (seq !== loadSeq) return
   const wrongs = await wrongBookRepo.listAll()
+  if (seq !== loadSeq) return
   wrongQuestionIds.value = new Set(wrongs.map((w) => w.questionId))
   resetTypeQuotasToAvailable()
 }
@@ -223,7 +224,14 @@ watch(onlyWrong, () => {
 <template>
   <div :class="['page page--wide', started && 'page--running']">
     <div v-if="!loadingSession && !started && !finished" class="page-head page-head--row">
-      <div class="page-head__left" @click="router.back()">
+      <div
+        class="page-head__left"
+        role="button"
+        tabindex="0"
+        aria-label="返回"
+        @click="router.back()"
+        @keydown.enter="router.back()"
+      >
         <van-icon name="arrow-left" size="20" />
         <h1 class="page-title page-title--sm">自测模式</h1>
       </div>
@@ -525,7 +533,7 @@ watch(onlyWrong, () => {
 .type-quota--active .type-quota__toggle {
   border-color: var(--brand);
   background: var(--brand);
-  color: #ffffff;
+  color: var(--on-brand);
 }
 .type-quota__info {
   display: flex;

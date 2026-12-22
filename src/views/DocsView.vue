@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import { showFailToast, showSuccessToast } from 'vant'
 import AdminDialog from '@/components/AdminDialog.vue'
 import { useDocsStore } from '@/stores/docs'
-import { useAdminStore } from '@/stores/admin'
+import { useAdminGuard } from '@/composables/useAdminGuard'
 import { hasWriteAuth } from '@/services/docs-api'
 import { fmtSize } from '@/utils/format'
 
@@ -14,34 +14,22 @@ const MAX_SIZE = 4 * 1024 * 1024
 
 const router = useRouter()
 const store = useDocsStore()
-const adminStore = useAdminStore()
+const { adminStore, showAdminDialog, guardedAction, onAdminVerified } = useAdminGuard()
 
 const uploading = ref(false)
 const uploadPhase = ref('')
 const refreshing = ref(false)
 
-// 管理员鉴权(复用 SubjectDetailView.vue 的 guardedAction 模式)
-const showAdminDialog = ref(false)
-const pendingAction = ref<(() => void) | null>(null)
-
-function guardedAction(action: () => void) {
-  if (adminStore.canOperate()) {
-    action()
-  } else {
-    pendingAction.value = action
-    showAdminDialog.value = true
-  }
+/** 上传同样走管理员门：删除有保护、上传无保护时非管理员可消耗云存储并污染资料库 */
+function onFileRead(fileItem: { file?: File } | { file?: File }[]) {
+  guardedAction(() => void doUpload(fileItem))
 }
 
-function onAdminVerified() {
-  if (pendingAction.value) {
-    pendingAction.value()
-    pendingAction.value = null
-  }
-}
-
-async function onFileRead(fileItem: any) {
-  const file: File = fileItem.file || fileItem
+async function doUpload(fileItem: { file?: File } | { file?: File }[]) {
+  const first = Array.isArray(fileItem) ? fileItem[0] : fileItem
+  const file: File | undefined =
+    first && 'file' in first && first.file ? first.file : first instanceof File ? first : undefined
+  if (!file) return
   if (file.size > MAX_SIZE) {
     showFailToast('文件超过 4MB 限制')
     return

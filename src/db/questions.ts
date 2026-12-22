@@ -31,18 +31,22 @@ export async function questionSourceHash(
   return sha256(JSON.stringify(normalized))
 }
 
+/** 单题序列化后不得超过同步分片上限（250KB，留骨架余量取 240KB） */
+export const MAX_QUESTION_BYTES = 240 * 1024
+
+function assertQuestionSyncable(input: QuestionInput): void {
+  const size = new Blob([JSON.stringify(input)]).size
+  if (size > MAX_QUESTION_BYTES) {
+    throw new Error(
+      `题目「${(input.stem || '').slice(0, 30)}…」内容过大（${Math.round(size / 1024)}KB），超过同步上限，请拆分附件或缩短题干`,
+    )
+  }
+}
+
 export const questionsRepo = {
-  /** 按科目查询未删除题目 */
+  /** 按科目查询未删除题目（deletedAt 的 null 存量已在 Dexie v8 归一化为 0） */
   async listBySubject(subjectId: string): Promise<Question[]> {
-    const arr = await db.questions
-      .where('[subjectId+deletedAt]')
-      .equals([subjectId, 0 as any])
-      .toArray()
-      .catch(async () => {
-        // 兜底：旧数据 deletedAt 可能为 null
-        const all = await db.questions.where('subjectId').equals(subjectId).toArray()
-        return all.filter((q) => !isDeleted(q.deletedAt))
-      })
+    const arr = await db.questions.where('[subjectId+deletedAt]').equals([subjectId, 0]).toArray()
     return arr.sort((a, b) => b.updatedAt - a.updatedAt)
   },
 
@@ -85,6 +89,7 @@ export const questionsRepo = {
   },
 
   async create(input: QuestionInput): Promise<Question> {
+    assertQuestionSyncable(input)
     const now = Date.now()
     const sourceHash = input.sourceHash || (await questionSourceHash(input))
     const q: Question = {
@@ -109,6 +114,9 @@ export const questionsRepo = {
 
   async createBulk(inputs: QuestionInput[]): Promise<Question[]> {
     if (inputs.length === 0) return []
+    // 落库前校验单题大小：超限题目进库后会让每轮云同步整体失败、其余题目永不上云，
+    // 必须在写入时就明确报错指出是哪道题（导入侧已有错误提示通道）。
+    for (const input of inputs) assertQuestionSyncable(input)
     const now = Date.now()
     const rows: Question[] = await Promise.all(
       inputs.map(async (input) => ({
@@ -216,28 +224,12 @@ export const questionsRepo = {
 
   /** 高效计数：用索引 count 而非拉全表 */
   async countBySubject(subjectId: string): Promise<number> {
-    try {
-      return await db.questions
-        .where('[subjectId+deletedAt]')
-        .equals([subjectId, 0 as any])
-        .count()
-    } catch {
-      const all = await db.questions.where('subjectId').equals(subjectId).toArray()
-      return all.filter((q) => !isDeleted(q.deletedAt)).length
-    }
+    return db.questions.where('[subjectId+deletedAt]').equals([subjectId, 0]).count()
   },
 
   /** 全库未删除题目总数（单次索引 count，避免 N+1） */
   async countAll(): Promise<number> {
-    try {
-      return await db.questions
-        .where('deletedAt')
-        .equals(0 as any)
-        .count()
-    } catch {
-      const all = await db.questions.toArray()
-      return all.filter((q) => !isDeleted(q.deletedAt)).length
-    }
+    return db.questions.where('deletedAt').equals(0).count()
   },
 
   /**
@@ -254,10 +246,17 @@ export const questionsRepo = {
       .until(() => results.length >= 100)
       .each((q) => {
         if (isDeleted(q.deletedAt)) return
+        // stem 类型防御：云端坏行已在同步入口过滤，这里再兜底避免搜索整体抛错
         if (
-          q.stem.toLowerCase().includes(kw) ||
+          String(q.stem ?? '')
+            .toLowerCase()
+            .includes(kw) ||
           (q.analysis || '').toLowerCase().includes(kw) ||
-          (q.options || []).some((o) => o.toLowerCase().includes(kw))
+          (q.options || []).some((o) =>
+            String(o ?? '')
+              .toLowerCase()
+              .includes(kw),
+          )
         ) {
           results.push(q)
         }

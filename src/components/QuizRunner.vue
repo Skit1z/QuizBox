@@ -11,6 +11,8 @@ import { attemptsRepo } from '@/db/attempts'
 import { wrongBookRepo } from '@/db/wrongbook'
 import { examSessionsRepo } from '@/db/examSessions'
 import { debounce } from '@/utils/debounce'
+import { formatAnswerValue } from '@/utils/format'
+import { useIsDesktop } from '@/composables/useIsDesktop'
 import type { AttemptMode, ExamSession, ExamSubMode, QuestionType } from '@/types'
 
 const props = defineProps<{
@@ -65,11 +67,8 @@ const aiLoading = ref<Record<string, boolean>>({})
 const progress = computed(() => Math.round(((idx.value + 1) / total.value) * 100))
 
 // ===== 答题卡（题目导航网格）=====
-const isDesktop = ref(typeof window !== 'undefined' && window.innerWidth >= 768)
+const isDesktop = useIsDesktop()
 const showCardMobile = ref(false)
-function onResize() {
-  isDesktop.value = window.innerWidth >= 768
-}
 
 /** 答题卡：各题是否已答（索引 → 是否作答） */
 const answeredMap = computed(() => {
@@ -94,19 +93,6 @@ const correctnessMap = computed(() => {
   }
   return m
 })
-const formatAnswerValue = (value: string | string[], type: string): string => {
-  if (type !== 'judge') {
-    return Array.isArray(value) ? value.join('、') : value
-  }
-  const display = (item: string) => {
-    const normalized = item.trim().toUpperCase()
-    if (normalized === 'T') return '正确'
-    if (normalized === 'F') return '错误'
-    return item
-  }
-  return Array.isArray(value) ? value.map(display).join('、') : display(value)
-}
-
 const answerText = computed(() => {
   const a = current.value?.answer
   if (!a) return ''
@@ -176,6 +162,14 @@ async function initSession() {
     session.value = props.initialSession
     answers.value = { ...props.initialSession.answers }
     startedAt.value = props.initialSession.startTime
+    // 恢复主观题评分防重状态：aiResult/selfRating 若不随会话落盘，恢复后恒为空，
+    // 重复点击 AI 评分/自评会重复写 attempts 与错题记录并重复刷新 SM-2 间隔。
+    const subjective = props.initialSession.subjective
+    if (subjective) {
+      aiResult.value = { ...(subjective.aiResult || {}) }
+      selfRating.value = { ...(subjective.selfRating || {}) }
+      recordedSubjective.value = new Set(subjective.recordedSubjective || [])
+    }
 
     // 优先恢复上次退出的题号，其次是首个未答题号
     const savedIdx = localStorage.getItem(`quizbox_last_idx_${props.initialSession.id}`)
@@ -228,10 +222,16 @@ function persistAnswersNow() {
   const currentSession = session.value
   if (!currentSession) return Promise.resolve()
   const snapshot = { ...answers.value }
+  // 主观题评分状态同步落盘，恢复会话时据此回填防重集合（见 initSession）
+  const subjectiveSnapshot: ExamSession['subjective'] = {
+    aiResult: { ...aiResult.value },
+    selfRating: { ...selfRating.value },
+    recordedSubjective: [...recordedSubjective.value],
+  }
   persistPromise = persistPromise
     .catch(() => undefined)
     .then(async () => {
-      await examSessionsRepo.updateAnswers(currentSession.id, snapshot)
+      await examSessionsRepo.updateAnswers(currentSession.id, snapshot, subjectiveSnapshot)
       if (session.value?.id === currentSession.id) {
         session.value = { ...session.value, answers: snapshot }
       }
@@ -262,7 +262,12 @@ function restoreSubmittedState() {
   }
   submitted.value = nextSubmitted
   gradeMap.value = nextGradeMap
+  // 客观题：恢复时已作答的题直接标记已记录，防恢复后重复 submit 重复写 attempt
+  for (const q of props.questions) {
+    if (nextSubmitted[q.id] && isObjective(q.type)) recorded.value.add(q.id)
+  }
   // resume 时把已有 AI 评分/自评记录的题标记为「已记录」，避免再次点击重复写 attempt
+  // （aiResult/selfRating 已在 initSession 从会话落盘状态回填）
   for (const q of props.questions) {
     if (aiResult.value[q.id] || selfRating.value[q.id] != null) {
       recordedSubjective.value.add(q.id)
@@ -450,14 +455,16 @@ async function callAi() {
       },
     ])
     aiResult.value[q.id] = res
-    await wrongBookRepo.recordAttempt({
-      questionId: q.id,
-      isCorrect: res.score >= 60,
-      selfRating: res.score,
-      reason: res.score < 60 ? 'AI 评分未达 60 分' : undefined,
-    })
+    persistAnswers()
+    // 错题本记录与 attempt 记录同在防重判断内：防重集合外无条件写错题本会重复刷新 SM-2
     if (!recordedSubjective.value.has(q.id)) {
       recordedSubjective.value.add(q.id)
+      await wrongBookRepo.recordAttempt({
+        questionId: q.id,
+        isCorrect: res.score >= 60,
+        selfRating: res.score,
+        reason: res.score < 60 ? 'AI 评分未达 60 分' : undefined,
+      })
       attemptsRepo.record({
         questionId: q.id,
         mode: props.mode,
@@ -484,18 +491,17 @@ function submitSelf(rating: number) {
       userAnswer: answers.value[current.value.id] || '',
       selfRating: rating,
     })
+    void wrongBookRepo.recordAttempt({
+      questionId: current.value.id,
+      isCorrect: rating >= 60,
+      selfRating: rating,
+      reason: rating < 60 ? '主观题自评未达 60 分' : undefined,
+    })
   }
-  void wrongBookRepo.recordAttempt({
-    questionId: current.value.id,
-    isCorrect: rating >= 60,
-    selfRating: rating,
-    reason: rating < 60 ? '主观题自评未达 60 分' : undefined,
-  })
 }
 
 onMounted(async () => {
   if (!total.value) return
-  window.addEventListener('resize', onResize)
   document.addEventListener('visibilitychange', onVisibilityChange)
   await initSession()
   sessionReady.value = true
@@ -510,7 +516,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopTimer()
-  window.removeEventListener('resize', onResize)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   saveCurrentIndex()
   // classic 模式：若已超时但未交卷，自动完成并记录结果（避免 session 卡在 in_progress）
@@ -593,9 +598,10 @@ const isWrongOption = (letter: string) => {
           <!-- 单选 -->
           <template v-if="current.type === 'single'">
             <div class="options-list">
-              <div
+              <button
                 v-for="(opt, i) in current.options"
                 :key="i"
+                type="button"
                 class="option-item"
                 :class="{
                   'option-item--selected': isSelected(String.fromCharCode(65 + i)),
@@ -617,16 +623,17 @@ const isWrongOption = (letter: string) => {
               >
                 <div class="option-badge">{{ String.fromCharCode(65 + i) }}</div>
                 <div class="option-text"><RichText :text="opt" /></div>
-              </div>
+              </button>
             </div>
           </template>
 
           <!-- 多选 -->
           <template v-else-if="current.type === 'multiple'">
             <div class="options-list">
-              <div
+              <button
                 v-for="(opt, i) in current.options"
                 :key="i"
+                type="button"
                 class="option-item"
                 :class="{
                   'option-item--selected': isSelected(String.fromCharCode(65 + i)),
@@ -648,14 +655,15 @@ const isWrongOption = (letter: string) => {
               >
                 <div class="option-badge">{{ String.fromCharCode(65 + i) }}</div>
                 <div class="option-text"><RichText :text="opt" /></div>
-              </div>
+              </button>
             </div>
           </template>
 
           <!-- 判断 -->
           <template v-else-if="current.type === 'judge'">
             <div class="options-list">
-              <div
+              <button
+                type="button"
                 class="option-item"
                 :class="{
                   'option-item--selected': isSelected('T'),
@@ -671,8 +679,9 @@ const isWrongOption = (letter: string) => {
                   <van-icon name="success" />
                 </div>
                 <div class="option-text">正确</div>
-              </div>
-              <div
+              </button>
+              <button
+                type="button"
                 class="option-item"
                 :class="{
                   'option-item--selected': isSelected('F'),
@@ -688,7 +697,7 @@ const isWrongOption = (letter: string) => {
                   <van-icon name="cross" />
                 </div>
                 <div class="option-text">错误</div>
-              </div>
+              </button>
             </div>
           </template>
 
@@ -986,6 +995,10 @@ const isWrongOption = (letter: string) => {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
   padding: var(--sp-3) var(--sp-4);
   background: var(--surface);
   border: 1.5px solid var(--border);
@@ -1008,11 +1021,11 @@ const isWrongOption = (letter: string) => {
 }
 .option-item--correct {
   border-color: var(--success) !important;
-  background: rgba(0, 180, 42, 0.06) !important;
+  background: rgba(var(--success-rgb), 0.06) !important;
 }
 .option-item--wrong {
   border-color: var(--danger) !important;
-  background: rgba(245, 63, 63, 0.06) !important;
+  background: rgba(var(--danger-rgb), 0.06) !important;
 }
 .option-badge {
   width: 26px;
@@ -1032,17 +1045,17 @@ const isWrongOption = (letter: string) => {
 .option-item--selected .option-badge {
   background: var(--brand);
   border-color: var(--brand);
-  color: #ffffff;
+  color: var(--on-brand);
 }
 .option-item--correct .option-badge {
   background: var(--success);
   border-color: var(--success);
-  color: #ffffff;
+  color: var(--on-brand);
 }
 .option-item--wrong .option-badge {
   background: var(--danger);
   border-color: var(--danger);
-  color: #ffffff;
+  color: var(--on-brand);
 }
 .option-text {
   font-size: 14px;

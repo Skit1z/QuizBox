@@ -14,7 +14,7 @@ import { uploadImage } from './docs-api'
  * marked v18 与 mammoth 都可能透传用户输入里的裸 HTML,产物最终走 v-html,
  * 必须在入库前清洗一次,避免存储型 XSS。
  */
-function sanitizeHtml(html: string): string {
+export function sanitizeHtml(html: string): string {
   return DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     // 禁用内联 style(可被用于 CSS 注入),保留 class 供 KaTeX/prose 样式

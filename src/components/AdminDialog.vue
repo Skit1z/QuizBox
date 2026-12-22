@@ -14,6 +14,20 @@ const emit = defineEmits<{
 const adminStore = useAdminStore()
 const password = ref('')
 const verifying = ref(false)
+/** 验证失败限速：连续失败指数退避（1s 起，上限 30s），挡住本机无限试口令 */
+const failedAttempts = ref(0)
+const locked = ref(false)
+let lockTimer: ReturnType<typeof setTimeout> | null = null
+
+function startLock() {
+  const delay = Math.min(1000 * 2 ** failedAttempts.value, 30000)
+  failedAttempts.value++
+  locked.value = true
+  if (lockTimer) clearTimeout(lockTimer)
+  lockTimer = setTimeout(() => {
+    locked.value = false
+  }, delay)
+}
 
 watch(
   () => props.show,
@@ -23,6 +37,7 @@ watch(
 )
 
 async function onConfirm() {
+  if (locked.value) return
   const pwd = password.value.trim()
   if (!pwd) {
     showFailToast('请输入管理密码')
@@ -32,10 +47,12 @@ async function onConfirm() {
   try {
     const ok = await adminStore.verify(pwd)
     if (ok) {
+      failedAttempts.value = 0
       emit('update:show', false)
       emit('verified')
     } else {
       showFailToast('密码错误')
+      startLock()
     }
   } finally {
     verifying.value = false
@@ -52,7 +69,7 @@ function onCancel() {
     :show="show"
     title="管理员验证"
     show-cancel-button
-    :confirm-button-text="verifying ? '验证中…' : '确定'"
+    :confirm-button-text="locked ? '请稍后再试…' : verifying ? '验证中…' : '确定'"
     :before-close="
       (action: string) => {
         if (action === 'confirm') {
@@ -69,6 +86,7 @@ function onCancel() {
       <p class="admin-dialog__hint">此操作需要管理员权限，请输入管理密码</p>
       <input
         v-model="password"
+        :disabled="locked"
         type="password"
         class="admin-dialog__input"
         placeholder="管理密码"

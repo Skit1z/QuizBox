@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { db } from '@/db'
-import { sha256 } from '@/utils/hash'
+import { hashPassword, verifyPassword } from '@/utils/hash'
 
 const META_KEY_ADMIN = 'admin_password_hash'
 
@@ -59,7 +59,12 @@ export const useAdminStore = defineStore('admin', {
 
     /** 设置/修改管理密码（同时写入本地缓存，并立即推送到云端） */
     async setPassword(password: string) {
-      const hash = await sha256(password)
+      if (!this._loaded) await this.load()
+      // store 层复查：已设置口令时只有已验证管理员能改口令（UI 的 v-if 只是显隐，不是门禁）
+      if (this.hasPassword && !this.isAdmin) {
+        throw new Error('无管理员权限：请先验证当前管理密码')
+      }
+      const hash = await hashPassword(password)
       await db.syncMeta.put({ key: META_KEY_ADMIN, value: hash })
       this._hash = hash
       this.hasPassword = true
@@ -72,8 +77,8 @@ export const useAdminStore = defineStore('admin', {
 
     /** 验证密码，正确则激活管理员会话 */
     async verify(password: string): Promise<boolean> {
-      const hash = await sha256(password)
-      if (hash === this._hash) {
+      if (!this._loaded) await this.load()
+      if (await verifyPassword(password, this._hash)) {
         this.isAdmin = true
         return true
       }
@@ -92,6 +97,9 @@ export const useAdminStore = defineStore('admin', {
      * - 已设置密码但未验证 → 返回 false（调用方需弹出验证弹窗）
      */
     canOperate(): boolean {
+      // 未加载完成前不能当「未设置密码」放行：初始 hasPassword=false 与「确未设密码」不可区分，
+      // 加载竞态窗口内点受保护按钮会绕过密码门（load 完成后 Pinia 状态变化会自动重渲染）。
+      if (!this._loaded) return false
       if (!this.hasPassword) return true
       return this.isAdmin
     },
