@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showConfirmDialog, showFailToast, showSuccessToast } from 'vant'
 import { questionsRepo } from '@/db/questions'
 import { useSubjectsStore } from '@/stores/subjects'
-import { useAdminStore } from '@/stores/admin'
+import { useAdminGuard } from '@/composables/useAdminGuard'
 import QuestionCard from '@/components/QuestionCard.vue'
 import ThemedSelect from '@/components/ThemedSelect.vue'
 import AdminDialog from '@/components/AdminDialog.vue'
@@ -17,10 +17,9 @@ import { QUESTION_TYPE_LABELS, type Question, type QuestionType } from '@/types'
 const route = useRoute()
 const router = useRouter()
 const subjectsStore = useSubjectsStore()
-const adminStore = useAdminStore()
+const { adminStore, showAdminDialog, guardedAction, onAdminVerified } = useAdminGuard()
 
 const subjectId = route.params.subjectId as string
-const focusId = (route.query.focus as string) || ''
 const questions = ref<Question[]>([])
 const loading = ref(true)
 const subjectName = ref('')
@@ -30,8 +29,6 @@ const managing = ref(false)
 const selectedIds = ref<string[]>([])
 const showMove = ref(false)
 const targetSubjectId = ref('')
-const showAdminDialog = ref(false)
-const pendingAction = ref<(() => void) | null>(null)
 
 // 题目操作气泡菜单
 const showPopoverMap = ref<Record<string, boolean>>({})
@@ -104,6 +101,11 @@ function removeOption(i: number) {
 }
 
 async function saveEdit() {
+  // sink 复查：确认时管理员状态可能已因远程改密失效，入口拦截不算数
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限')
+    return
+  }
   const stem = editStem.value.trim()
   if (!stem) {
     showFailToast('请输入题干')
@@ -216,9 +218,15 @@ const filteredQuestions = computed(() => {
     if (typeFilter.value && q.type !== typeFilter.value) return false
     if (!kw) return true
     return (
-      q.stem.toLowerCase().includes(kw) ||
+      String(q.stem ?? '')
+        .toLowerCase()
+        .includes(kw) ||
       (q.analysis || '').toLowerCase().includes(kw) ||
-      (q.options || []).some((o) => o.toLowerCase().includes(kw))
+      (q.options || []).some((o) =>
+        String(o ?? '')
+          .toLowerCase()
+          .includes(kw),
+      )
     )
   })
 })
@@ -227,15 +235,31 @@ const selectedCount = computed(() => selectedIds.value.length)
 
 async function load() {
   loading.value = true
-  const [qs] = await Promise.all([questionsRepo.listBySubject(subjectId), subjectsStore.load()])
-  questions.value = qs
-  subjectName.value = subjectsStore.list.find((s) => s.id === subjectId)?.name || ''
-  selectedIds.value = selectedIds.value.filter((id) => qs.some((q) => q.id === id))
-  loading.value = false
+  try {
+    const [qs] = await Promise.all([
+      questionsRepo.listBySubject(subjectId),
+      subjectsStore.load(true),
+    ])
+    questions.value = qs
+    subjectName.value = subjectsStore.list.find((s) => s.id === subjectId)?.name || ''
+    selectedIds.value = selectedIds.value.filter((id) => qs.some((q) => q.id === id))
+  } catch {
+    showFailToast('加载失败，请重试')
+  } finally {
+    loading.value = false
+  }
 }
 
 async function removeQuestion(id: string) {
-  await showConfirmDialog({ title: '删除题目', message: '确定删除这道题？' })
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限')
+    return
+  }
+  try {
+    await showConfirmDialog({ title: '删除题目', message: '确定删除这道题？' })
+  } catch {
+    return
+  }
   await questionsRepo.remove(id)
   questions.value = questions.value.filter((q) => q.id !== id)
   showSuccessToast('已删除')
@@ -257,14 +281,22 @@ function selectVisible() {
 }
 
 async function batchRemove() {
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限')
+    return
+  }
   if (!selectedCount.value) {
     showFailToast('请先选择题目')
     return
   }
-  await showConfirmDialog({
-    title: '删除题目',
-    message: `确定删除选中的 ${selectedCount.value} 道题？`,
-  })
+  try {
+    await showConfirmDialog({
+      title: '删除题目',
+      message: `确定删除选中的 ${selectedCount.value} 道题？`,
+    })
+  } catch {
+    return
+  }
   const removedIds = new Set(selectedIds.value)
   await questionsRepo.removeBulk(selectedIds.value)
   questions.value = questions.value.filter((q) => !removedIds.has(q.id))
@@ -286,6 +318,10 @@ function openMove() {
 }
 
 async function batchMove() {
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限')
+    return
+  }
   if (!targetSubjectId.value || !selectedCount.value) return
   const movedIds = new Set(selectedIds.value)
   await questionsRepo.moveToSubject(selectedIds.value, targetSubjectId.value)
@@ -303,23 +339,6 @@ function practiceSelected() {
   router.push({ name: 'practice', query: { questionIds: selectedIds.value.join(',') } })
 }
 
-/** 尝试执行受保护操作，未验证则弹出密码弹窗 */
-function guardedAction(action: () => void) {
-  if (adminStore.canOperate()) {
-    action()
-  } else {
-    pendingAction.value = action
-    showAdminDialog.value = true
-  }
-}
-
-function onAdminVerified() {
-  if (pendingAction.value) {
-    pendingAction.value()
-    pendingAction.value = null
-  }
-}
-
 onMounted(async () => {
   await adminStore.load()
   await load()
@@ -329,7 +348,14 @@ onMounted(async () => {
 <template>
   <div class="page">
     <div class="page-head page-head--row">
-      <div class="page-head__left" @click="router.back()">
+      <div
+        class="page-head__left"
+        role="button"
+        tabindex="0"
+        aria-label="返回"
+        @click="router.back()"
+        @keydown.enter="router.back()"
+      >
         <van-icon name="arrow-left" size="20" />
         <div>
           <h1 class="page-title page-title--sm">{{ subjectName || '题目列表' }}</h1>
@@ -337,11 +363,12 @@ onMounted(async () => {
         </div>
       </div>
       <div class="head-actions">
-        <button class="icon-btn" @click="guardedAction(toggleManage)">
+        <button class="icon-btn" aria-label="管理模式" @click="guardedAction(toggleManage)">
           <van-icon :name="managing ? 'cross' : 'records-o'" size="18" />
         </button>
         <button
           class="fab"
+          aria-label="导入题库"
           @click="guardedAction(() => router.push({ name: 'import', query: { subjectId } }))"
         >
           <van-icon name="add-o" size="18" />
@@ -391,7 +418,7 @@ onMounted(async () => {
           :class="{ 'swipe-card--selected': managing && selectedIds.includes(q.id) }"
           @click="managing ? toggleSelect(q.id) : null"
         >
-          <QuestionCard :question="q" :index="i" :show-answer="true" :highlight="focusId === q.id">
+          <QuestionCard :question="q" :index="i" :show-answer="true">
             <template #action>
               <ActionPopover
                 v-model:show="showPopoverMap[q.id]"
@@ -411,7 +438,7 @@ onMounted(async () => {
                   })
                 "
               >
-                <button type="button" class="q-action-btn">
+                <button type="button" class="q-action-btn" aria-label="题目操作">
                   <van-icon name="ellipsis" size="16" />
                 </button>
               </ActionPopover>
@@ -452,12 +479,7 @@ onMounted(async () => {
               :class="{ 'swipe-card--selected': managing && selectedIds.includes(item.id) }"
               @click="managing ? toggleSelect(item.id) : null"
             >
-              <QuestionCard
-                :question="item"
-                :index="index"
-                :show-answer="true"
-                :highlight="focusId === item.id"
-              >
+              <QuestionCard :question="item" :index="index" :show-answer="true">
                 <template #action>
                   <ActionPopover
                     v-model:show="showPopoverMap[item.id]"
@@ -477,7 +499,7 @@ onMounted(async () => {
                       })
                     "
                   >
-                    <button type="button" class="q-action-btn">
+                    <button type="button" class="q-action-btn" aria-label="题目操作">
                       <van-icon name="ellipsis" size="16" />
                     </button>
                   </ActionPopover>
@@ -658,7 +680,7 @@ onMounted(async () => {
   border-radius: var(--r-full);
   border: none;
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -745,8 +767,8 @@ onMounted(async () => {
   margin: 0;
 }
 .q-action-btn {
-  width: 30px;
-  height: 30px;
+  width: 40px;
+  height: 40px;
   border: none;
   background: transparent;
   color: var(--text-3);
@@ -823,7 +845,7 @@ onMounted(async () => {
 .edit-q__judge-btn--active {
   border-color: var(--brand);
   background: var(--brand);
-  color: #ffffff;
+  color: var(--on-brand);
 }
 .edit-q__option {
   display: flex;

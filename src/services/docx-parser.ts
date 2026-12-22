@@ -16,7 +16,13 @@ export interface DocxParseResult {
 export async function parseDocx(file: File): Promise<DocxParseResult> {
   const arrayBuffer = await file.arrayBuffer()
 
-  const htmlResult = await mammoth.convertToHtml({ arrayBuffer })
+  let htmlResult
+  try {
+    htmlResult = await mammoth.convertToHtml({ arrayBuffer })
+  } catch {
+    // 损坏/非法 docx 统一提示，不让 mammoth 原始错误文本直达上层（与 doc-render 一致）
+    throw new Error('Word 文档格式无法解析，请确认文件完整')
+  }
 
   // 从 HTML 中提取 base64 图片
   const images: ParsedImage[] = []

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { showSuccessToast, showFailToast } from 'vant'
 import { useSettingsStore, type AiSettings, type BankSyncSettings } from '@/stores/settings'
@@ -8,12 +8,30 @@ import { AI_PROVIDERS, findProvider } from '@/services/ai-providers'
 import { THEME_COLORS, type ThemeColor } from '@/themes/tokens'
 import ThemedSelect from '@/components/ThemedSelect.vue'
 import type { SelectOption } from '@/components/ThemedSelect.vue'
+import { useIsDesktop } from '@/composables/useIsDesktop'
+import { fetchWithTimeout } from '@/utils/http'
+import { updateHistory } from '@/data/updateHistory'
 
 const settings = useSettingsStore()
 const adminStore = useAdminStore()
 const router = useRouter()
 const ai = ref<AiSettings>({ ...settings.ai })
 const bank = ref<BankSyncSettings>({ ...settings.bankSync })
+/** 表单是否已加载完成：加载窗口内的编辑会被 onMounted 的回填覆盖，须先禁用 */
+const formLoaded = ref(false)
+/**
+ * 凭据区锁定：已设置管理密码且未验证时，AI/BANK/OCR 凭据不回填、不保存。
+ * 此前任何人打开设置页都能读出明文 BANK_KEY 并覆盖密钥/改 AI baseUrl。
+ */
+const credentialsLocked = computed(() => adminStore.hasPassword && !adminStore.isAdmin)
+
+function requireAdmin(): boolean {
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限，请先在下方验证管理密码')
+    return false
+  }
+  return true
+}
 const bankTesting = ref(false)
 const bankSyncing = ref(false)
 const bankResult = ref<{ type: 'success' | 'error'; msg: string } | null>(null)
@@ -21,259 +39,7 @@ const bankResult = ref<{ type: 'success' | 'error'; msg: string } | null>(null)
 const version = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : ''
 
 const showHistory = ref(false)
-const updateHistory = [
-  {
-    version: '2026-07-15 10-09',
-    date: '2026-07-15',
-    logs: [
-      '修复「资料」带图片的 Word 文档无法上传的问题,图片现可正常上传与显示',
-      '修复网络波动时文档列表可能被清空的问题,清单读取异常不再覆盖已有文档',
-      '修复 Markdown 代码块内 $ 符号被误渲染为数学公式的问题',
-      '未配置同步密钥时上传按钮自动置灰,文档解析失败给出明确提示',
-      '升级 Vite / Vue Router 等底层依赖至最新版,优化构建与运行体验',
-    ],
-  },
-  {
-    version: '2026-07-14 21-29',
-    date: '2026-07-14',
-    logs: [
-      '新增「资料」功能:支持上传 Word/Markdown 文档在线阅读,文档云端存储跨设备共享',
-      '文档阅读零解析开销,上传时即解析为 HTML,图片单独存储自动加载',
-      '支持 GFM Markdown 语法与 KaTeX 数学公式渲染',
-      '本地缓存已渲染文档,二次打开秒开,断网也可阅读',
-    ],
-  },
-  {
-    version: '2026-07-13 21-06',
-    date: '2026-07-13',
-    logs: [
-      '修复不同大题题号重复时答案串用、有效题目被误判为答案表的问题',
-      '修复 Word 自动编号和无标点选项在导入时丢失，保留原始 DOCX 的完整题目边界',
-      '导入预览优先显示缺答案题，导入完成后按原因汇总文件内重复、题库已有和空题干',
-      '构建版本号固定使用北京时间，避免 Vercel 与本地构建相差 8 小时',
-    ],
-  },
-  {
-    version: '2026-07-13 12-00',
-    date: '2026-07-13',
-    logs: [
-      '修复同步期间新增修改可能被同步水位跳过的问题，避免本地变更漏传',
-      '修复限时考试在后台挂起后时间停止、答题历史未按时间裁剪的问题',
-      '修复不同选项题目被误判重复，并只保存实际入库题目引用的图片',
-      '主观题 AI 低分或低自评会进入错题复习，错题页统一通过数据仓库读取题目',
-      '云端同步收敛为 Vercel 分片协议，增加请求大小、分片结构和可选 BANK_KEY 校验',
-      '默认启用同源 Vercel Blob 同步，无需额外配置即可连接当前项目的 Blob',
-    ],
-  },
-  {
-    version: '2026-07-09 08-34',
-    date: '2026-07-09',
-    logs: [
-      '题库列表页的题型筛选框改为只显示当前科目实际存在的题型，不再列出空题型',
-      '导入预览页的「导入」「返回重试」按钮从底部移到顶部，列表更清爽',
-      '导入预览页新增「AI 补答案」按钮：可一键对缺答案的题目批量调用 AI 补全答案与解析',
-    ],
-  },
-  {
-    version: '2026-07-08 09-15',
-    date: '2026-07-08',
-    logs: ['移除提交时自动递增版本号的钩子，版本号改为构建时刻（yyyy-mm-dd hh-mm）'],
-  },
-  {
-    version: '1.10.1',
-    date: '2026-07-08',
-    logs: [
-      '修复关闭浏览器标签页时未触发的防抖同步丢失问题（pagehide 时 flush）',
-      '优化填空/简答题答题写入：改为防抖 400ms 批量写，减少 IndexedDB 写入压力',
-      '优化题库列表增删改：改为乐观局部更新，不再每次全量重新加载',
-      '答题记录表自动裁剪：每题保留最近 50 条，避免无限增长拖慢查询',
-      '清理死代码：移除未使用的 parseQuestionsWithAI、notifyChange 等',
-      '移除附件表的 synced 字段（WebDAV 附件同步已删除，字段无人使用）',
-      '清理文档中残留的 WebDAV 相关说明',
-    ],
-  },
-  {
-    version: '1.9.1',
-    date: '2026-07-07',
-    logs: [
-      '移除 WebDAV 同步功能（已用不上），同步仅保留云端题库分片同步一条路径',
-      '修复开始新自测时会误删所有已保存的未完成自测会话的问题',
-      '修复导入预览列表在删除/排序后编辑错位、AI 校对 loading 显示到错误行的问题',
-      '修复自测恢复后再次点击 AI 评分或自评会重复记录答题历史的问题',
-      '修复题库页被缓存后重回不刷新、显示陈旧科目和题数的问题',
-      '统一填空题「同空多备选答案」的分隔约定（；专属备选分隔，避免判分与解析层不一致）',
-      '清理无用的 revision 字段（每次写入都在维护但同步合并从未使用）',
-    ],
-  },
-  {
-    version: '1.8.2',
-    date: '2026-07-07',
-    logs: [
-      '修复导入 OCR 题库时防盗版水印（vx 联系方式、版权声明、导出来源等）混入题干和选项的问题',
-      '修复填空题答案带「第X空：」前缀时前缀被当成答案内容、以及同空多备选答案被误拆成多个空的问题',
-      '填空题判分支持同一空的多个等价答案（用中文分号 ；分隔），用户填写任一备选即判对',
-    ],
-  },
-  {
-    version: '1.8.1',
-    date: '2026-06-30',
-    logs: [
-      '自测题型选择支持按每类题设置题量，并显示可选、已做、未做统计',
-      '自测模式新增全部、未做、做过筛选，可按学习记录定向刷题',
-      '收窄网页端自测配置区域，移除考试页顶部多余题型提示，并精简答题卡图例',
-    ],
-  },
-  {
-    version: '1.8.0',
-    date: '2026-06-30',
-    logs: [
-      '重做自测模式题型选择区域，改为带题量统计的卡片式多选，移动端选择更清晰',
-      '题型选择增加选中勾选状态、悬停和按压反馈，提升自测配置体验',
-    ],
-  },
-  {
-    version: '1.7.30',
-    date: '2026-06-30',
-    logs: [
-      '调整答题卡图例结构，确保当前、已答、正确、错误、未答标记始终显示在题号网格最前面',
-      '移除更新历史弹窗顶部的统计说明文字，让界面更简洁',
-      '更新项目协作规范，要求每次版本更新同步维护应用内更新历史',
-    ],
-  },
-  {
-    version: '1.7.23',
-    date: '2026-06-30',
-    logs: [
-      '取消普通进入自测模式时自动恢复最近一次自测，仅保留通过 sessionId 明确恢复指定自测的能力（82de384）',
-      '更新项目协作规范：日常开发与修复默认直接在 dev 分支完成，不再默认新建临时分支（756e667）',
-    ],
-  },
-  {
-    version: '1.7.22',
-    date: '2026-06-30',
-    logs: [
-      '修复云端题库推送失败后仍推进 lastBankSyncAt 的问题，避免未上传的本地变更在下次同步中被跳过（58f7934）',
-      '修复 PDF OCR 图片下载失败时 [IMG_n] 占位与附件索引错配的问题（58f7934）',
-      '题目跨科目移动时自动清空旧章节引用，避免出现跨科目的孤儿 chapterId（58f7934）',
-      '编辑题型切换为判断、填空、简答或论述时清空旧选项，避免历史选项残留（58f7934）',
-      '移除做题后单独的“回答正确/回答错误”徽标，主观题答案反馈改为中性显示（58f7934）',
-    ],
-  },
-  {
-    version: '1.7.21',
-    date: '2026-06-30',
-    logs: [
-      '隐藏页面滚动条并锁定做题页滑动回弹，减少移动端误触和页面弹跳（91940c6）',
-      '优化答题卡网格与当前题定位，移动端和桌面端答题导航更清晰（91940c6）',
-      '调整练习流程，保留做题状态持久化，同时优化进入与继续练习体验（91940c6）',
-    ],
-  },
-  {
-    version: '1.7.20',
-    date: '2026-06-30',
-    logs: [
-      '云端题库推送遇到 409 manifest 冲突时，自动重拉远端、合并变化后有界重试（4a3a942）',
-      '修复多设备并发推送可能反复冲突的问题，降低同步活锁概率（4a3a942）',
-    ],
-  },
-  {
-    version: '1.7.19',
-    date: '2026-06-30',
-    logs: [
-      '兼容 @vercel/blob 2.x 的固定路径覆盖策略，显式允许覆盖 manifest、meta 和分片文件（49aabb3）',
-      '修复云端题库推送时因 Blob 已存在导致的 500 错误（49aabb3）',
-    ],
-  },
-  {
-    version: '1.7.18',
-    date: '2026-06-30',
-    logs: [
-      '管理员密码变化也纳入云端题库推送门控，解决只改密码但没有题库变更时不上云的问题（592072b）',
-      '同步前确保管理员状态已加载，避免未加载状态误判本地密码为空（592072b）',
-    ],
-  },
-  {
-    version: '1.7.17',
-    date: '2026-06-30',
-    logs: [
-      '答题卡放大并居中显示，桌面端做题侧栏加宽，改善长时间刷题的可读性（213aced）',
-      '首页展示当前应用版本号，方便确认部署与 PWA 缓存是否已更新（213aced）',
-    ],
-  },
-  {
-    version: '1.7.15',
-    date: '2026-06-30',
-    logs: [
-      '拆分 mammoth 相关重依赖到独立 vendor chunk，消除构建体积 warning（a82cc5e）',
-      '优化 PWA 自动更新策略，切回前台或检测到新 Service Worker 时更快切换到新版本（68b2e82）',
-    ],
-  },
-  {
-    version: '1.7.12',
-    date: '2026-06-30',
-    logs: [
-      '删除科目时级联软删其下题目与章节，避免题库计数和云端分片残留孤儿数据（f0eb89d）',
-      '修复题量减少后云端旧分片泄漏的问题，保持远端分片数与本地题目一致（f0eb89d）',
-      '练习入口会清理旧的进行中自测，减少“我的练习”里残留无效场次（f0eb89d）',
-    ],
-  },
-  {
-    version: '1.7.11',
-    date: '2026-06-30',
-    logs: [
-      '修复导入、复习和题目编辑中的数据一致性问题（318c9be）',
-      'AI 连接错误提示更明确，导入解析失败时能展示更可操作的原因（318c9be）',
-      '考试恢复时同时恢复考试记录与题目列表，避免只恢复 session 导致页面不完整（318c9be）',
-    ],
-  },
-  {
-    version: '1.6.1',
-    date: '2026-06-29',
-    logs: [
-      '题库管理交互升级：支持科目列表、题目列表、编辑、移动、删除和错题本入口迁移（d05b1cc）',
-      '考试模式重构，支持按题型配置题量并统一生成考试结果（d05b1cc）',
-      '引入版本号标准化脚本，同步更新 package、Tauri 配置和锁文件（d05b1cc）',
-    ],
-  },
-  {
-    version: '1.56',
-    date: '2026-06-29',
-    logs: [
-      '云端题库同步升级为按科目分片 + SHA-256 哈希增量同步（78ce31b）',
-      '新增 manifest、meta、shard_sub_* 存储结构，降低大题库同步时的传输与 Blob 操作成本（78ce31b）',
-      '管理员密码哈希随 meta 分片跨设备共享，仍由客户端本地验证权限（78ce31b）',
-    ],
-  },
-  {
-    version: '1.22',
-    date: '2026-06-28',
-    logs: [
-      '新增 docx、Markdown、PDF 多格式导入入口（82796b8）',
-      '引入规则解析器，在没有 AI Token 的情况下也能解析常见题库文本（82796b8）',
-      'PDF 导入接入 PaddleOCR 任务流，支持识别文本并保留图片占位（82796b8）',
-    ],
-  },
-  {
-    version: '0.1.0',
-    date: '2026-06-28',
-    logs: [
-      '创建题盒 QuizBox 初版：包含本地题库、刷题、自测、考试、错题本和设置页面（535af19）',
-      '建立 Dexie 本地数据库、Vue Router 页面结构、Pinia 设置与科目状态管理（535af19）',
-      '实现 Tauri 桌面端基础配置、Vite 构建、PWA 入口和统一设计语言雏形（535af19）',
-    ],
-  },
-]
-
-const isDesktop = ref(typeof window !== 'undefined' && window.innerWidth >= 768)
-const updateLayout = () => {
-  isDesktop.value = window.innerWidth >= 768
-}
-onMounted(() => {
-  window.addEventListener('resize', updateLayout)
-})
-onBeforeUnmount(() => {
-  window.removeEventListener('resize', updateLayout)
-})
+const isDesktop = useIsDesktop()
 
 const popupStyle = computed(() => {
   if (isDesktop.value) {
@@ -319,12 +85,12 @@ function parseLog(log: string): LogDetail {
     type = 'fix'
     typeLabel = '修复'
     typeColor = 'var(--danger)'
-    typeBg = 'rgba(245, 63, 63, 0.08)'
+    typeBg = 'rgba(var(--danger-rgb), 0.08)'
   } else if (text.startsWith('新增') || text.startsWith('引入') || text.startsWith('添加')) {
     type = 'feat'
     typeLabel = '新增'
     typeColor = 'var(--success)'
-    typeBg = 'rgba(0, 180, 42, 0.08)'
+    typeBg = 'rgba(var(--success-rgb), 0.08)'
   } else if (
     text.startsWith('优化') ||
     text.startsWith('提升') ||
@@ -399,6 +165,10 @@ async function loginAdmin() {
     return
   }
   adminLoginPwd.value = ''
+  // 登录后凭据区解锁：此时才把已解密的密钥回填到表单（锁定期间刻意不回填）
+  ai.value = { ...settings.ai }
+  bank.value = { ...settings.bankSync }
+  ocrToken.value = settings.ocr.token
   showSuccessToast('已登入管理员')
 }
 
@@ -459,14 +229,18 @@ function onSelectProvider(id: string) {
   const p = findProvider(id)
   if (!p) return
   const wasCustom = isCustom.value
+  // 必须在赋值前取旧供应商默认模型：赋值后 currentProvider 已按新供应商计算，
+  // 再与当前 model 自比条件几乎永远不成立，切换后模型不更新。
+  const prevDefaultModel = currentProvider.value.model
   ai.value.providerId = id
   ai.value.baseUrl = p.baseUrl
-  if (p.model && (wasCustom || !ai.value.model || ai.value.model === currentProvider.value.model)) {
+  if (p.model && (wasCustom || !ai.value.model || ai.value.model === prevDefaultModel)) {
     ai.value.model = p.model
   }
 }
 
 async function saveAi() {
+  if (!requireAdmin()) return
   if (!ai.value.apiKey.trim()) {
     showFailToast('请填写 API Key')
     return
@@ -483,6 +257,7 @@ const testing = ref(false)
 // 检测结果状态行：type=success|error|空，msg=展示文本
 const testResult = ref<{ type: 'success' | 'error'; msg: string } | null>(null)
 async function testModel() {
+  if (!requireAdmin()) return
   if (testing.value) return
   if (!ai.value.apiKey.trim()) {
     testResult.value = { type: 'error', msg: '请先填写 API Key' }
@@ -510,6 +285,7 @@ async function testModel() {
 }
 
 async function saveBank() {
+  if (!requireAdmin()) return false
   if (/^vercel_blob_rw_/i.test(bank.value.key.trim())) {
     bankResult.value = {
       type: 'error',
@@ -527,6 +303,7 @@ async function saveBank() {
 }
 
 async function testBank() {
+  if (!requireAdmin()) return
   if (bankTesting.value) return
   if (/^vercel_blob_rw_/i.test(bank.value.key.trim())) {
     bankResult.value = {
@@ -557,6 +334,7 @@ async function testBank() {
 }
 
 async function manualBankSync() {
+  if (!requireAdmin()) return
   if (bankSyncing.value) return
   // 先确保已保存最新配置
   const saved = await saveBank()
@@ -587,10 +365,12 @@ const ocrTesting = ref(false)
 const ocrResult = ref<{ type: 'success' | 'error'; msg: string } | null>(null)
 
 async function saveOcr() {
+  if (!requireAdmin()) return
   await settings.saveOcr({ token: ocrToken.value.trim() })
   showSuccessToast('OCR 设置已保存')
 }
 async function testOcr() {
+  if (!requireAdmin()) return
   if (ocrTesting.value) return
   const tk = ocrToken.value.trim()
   if (!tk) {
@@ -601,9 +381,13 @@ async function testOcr() {
   ocrResult.value = null
   try {
     // 用 jobs 接口做一个空的 GET 请求验证 Token 有效性
-    const res = await fetch('https://paddleocr.aistudio-app.com/api/v2/ocr/jobs', {
-      headers: { Authorization: `bearer ${tk}` },
-    })
+    const res = await fetchWithTimeout(
+      'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs',
+      {
+        headers: { Authorization: `bearer ${tk}` },
+      },
+      15000,
+    )
     if (res.ok || res.status === 404) {
       ocrResult.value = { type: 'success', msg: 'Token 验证通过' }
     } else if (res.status === 401 || res.status === 403) {
@@ -619,11 +403,21 @@ async function testOcr() {
 }
 
 onMounted(async () => {
-  await settings.load()
-  await adminStore.load()
-  ai.value = { ...settings.ai }
-  bank.value = { ...settings.bankSync }
-  ocrToken.value = settings.ocr.token
+  try {
+    await settings.load()
+    await adminStore.load()
+    // 未验证管理员时不回填任何凭据（DOM 里就是明文，type=password 只遮挡视觉）
+    if (!credentialsLocked.value) {
+      ai.value = { ...settings.ai }
+      bank.value = { ...settings.bankSync }
+      ocrToken.value = settings.ocr.token
+    }
+  } catch {
+    // 加载失败不能留下「未设置密码」假状态：明确提示且表单保持禁用
+    showFailToast('设置加载失败，请刷新重试')
+  } finally {
+    formLoaded.value = true
+  }
 })
 </script>
 
@@ -638,9 +432,14 @@ onMounted(async () => {
       <span>{{ settings.secretErrors.join('、') }} 解密失败，请重新填写并保存。</span>
     </div>
 
+    <div v-if="credentialsLocked" class="test-result credential-hint">
+      <van-icon name="lock" />
+      <span>已设置管理密码：凭据需验证管理员后才能查看/修改。</span>
+    </div>
+
     <!-- ===== AI 接口 ===== -->
     <div class="section-title">AI 接口</div>
-    <div class="card">
+    <div class="card" :class="{ 'card--locked': credentialsLocked || !formLoaded }">
       <div class="field-group">
         <div class="field">
           <label class="field__label">供应商</label>
@@ -705,8 +504,21 @@ onMounted(async () => {
       </div>
 
       <div class="btn-row">
-        <van-button type="primary" round @click="saveAi">保存</van-button>
-        <van-button plain type="primary" round :loading="testing" @click="testModel">
+        <van-button
+          type="primary"
+          round
+          :disabled="credentialsLocked || !formLoaded"
+          @click="saveAi"
+          >保存</van-button
+        >
+        <van-button
+          plain
+          type="primary"
+          round
+          :loading="testing"
+          :disabled="credentialsLocked || !formLoaded"
+          @click="testModel"
+        >
           {{ testing ? '检测中…' : '检测模型' }}
         </van-button>
       </div>
@@ -714,7 +526,7 @@ onMounted(async () => {
 
     <!-- ===== 云端题库同步 ===== -->
     <div class="section-title">云端题库同步（跨设备）</div>
-    <div class="card">
+    <div class="card" :class="{ 'card--locked': credentialsLocked || !formLoaded }">
       <div class="field-group">
         <div class="field field--row">
           <label class="field__label">启用</label>
@@ -744,13 +556,33 @@ onMounted(async () => {
         <span>{{ bankResult.msg }}</span>
       </div>
       <div class="btn-row">
-        <van-button type="primary" round @click="saveBank">保存</van-button>
-        <van-button plain type="primary" round :loading="bankTesting" @click="testBank">
+        <van-button
+          type="primary"
+          round
+          :disabled="credentialsLocked || !formLoaded"
+          @click="saveBank"
+          >保存</van-button
+        >
+        <van-button
+          plain
+          type="primary"
+          round
+          :loading="bankTesting"
+          :disabled="credentialsLocked || !formLoaded"
+          @click="testBank"
+        >
           {{ bankTesting ? '检测中…' : '检测接口' }}
         </van-button>
       </div>
       <div v-if="bank.enabled" style="margin-top: var(--sp-3)">
-        <van-button block plain round :loading="bankSyncing" @click="manualBankSync">
+        <van-button
+          block
+          plain
+          round
+          :loading="bankSyncing"
+          :disabled="credentialsLocked || !formLoaded"
+          @click="manualBankSync"
+        >
           {{ bankSyncing ? '同步中…' : '立即同步' }}
         </van-button>
       </div>
@@ -758,7 +590,7 @@ onMounted(async () => {
 
     <!-- ===== OCR 服务 ===== -->
     <div class="section-title">OCR 服务（PDF 导入）</div>
-    <div class="card">
+    <div class="card" :class="{ 'card--locked': credentialsLocked || !formLoaded }">
       <div class="field-group">
         <div class="field">
           <label class="field__label">PaddleOCR Token</label>
@@ -782,8 +614,21 @@ onMounted(async () => {
         <span>{{ ocrResult.msg }}</span>
       </div>
       <div class="btn-row">
-        <van-button type="primary" round @click="saveOcr">保存</van-button>
-        <van-button plain type="primary" round :loading="ocrTesting" @click="testOcr">
+        <van-button
+          type="primary"
+          round
+          :disabled="credentialsLocked || !formLoaded"
+          @click="saveOcr"
+          >保存</van-button
+        >
+        <van-button
+          plain
+          type="primary"
+          round
+          :loading="ocrTesting"
+          :disabled="credentialsLocked || !formLoaded"
+          @click="testOcr"
+        >
           {{ ocrTesting ? '检测中…' : '检测连接' }}
         </van-button>
       </div>
@@ -1039,6 +884,17 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+/* 未验证管理员/未加载完成时凭据区整体锁定：pointer-events 禁止交互 + 视觉弱化 */
+.card--locked {
+  pointer-events: none;
+  opacity: 0.55;
+}
+.credential-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
 .card {
   background: var(--surface);
   border-radius: var(--r-lg);
@@ -1065,7 +921,7 @@ onMounted(async () => {
   font-size: 11px;
   font-weight: 500;
   color: var(--success);
-  background: rgba(0, 180, 42, 0.1);
+  background: rgba(var(--success-rgb), 0.1);
   padding: 1px 8px;
   border-radius: var(--r-full);
 }
@@ -1092,11 +948,11 @@ onMounted(async () => {
 }
 .test-result--ok {
   color: var(--success);
-  background: rgba(0, 180, 42, 0.08);
+  background: rgba(var(--success-rgb), 0.08);
 }
 .test-result--err {
   color: var(--danger);
-  background: rgba(245, 63, 63, 0.08);
+  background: rgba(var(--danger-rgb), 0.08);
 }
 .secret-warning {
   margin-bottom: var(--sp-4);
@@ -1278,11 +1134,11 @@ onMounted(async () => {
 }
 .admin-status--on {
   color: var(--success);
-  background: rgba(0, 180, 42, 0.08);
+  background: rgba(var(--success-rgb), 0.08);
 }
 .admin-status--locked {
   color: var(--danger);
-  background: rgba(245, 63, 63, 0.08);
+  background: rgba(var(--danger-rgb), 0.08);
 }
 .admin-tools {
   display: flex;
@@ -1389,7 +1245,7 @@ onMounted(async () => {
 .history-timeline__item:hover .history-timeline__node {
   transform: scale(1.2);
   background: var(--success);
-  box-shadow: 0 0 0 3px rgba(0, 180, 42, 0.2);
+  box-shadow: 0 0 0 3px rgba(var(--success-rgb), 0.2);
 }
 .history-card {
   background: var(--surface);

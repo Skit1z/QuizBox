@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { uid } from '@/db'
 import { docsRepo } from '@/db/docs'
 import { uploadDoc, listDocs, fetchDoc, deleteDoc } from '@/services/docs-api'
-import { renderDoc, type RenderProgress } from '@/services/doc-render'
+import { renderDoc, sanitizeHtml, type RenderProgress } from '@/services/doc-render'
 import type { DocMeta, DocRecord } from '@/types'
 
 /**
@@ -71,18 +71,22 @@ export const useDocsStore = defineStore('docs', {
     async open(id: string) {
       this.currentLoading = true
       try {
+        // 阅读侧二次清洗（纵深防御）：入库产物可能被直调 API 绕过上传清洗、
+        // 或缓存被污染，v-html 前一律重新 sanitize 后再赋值/落缓存，
+        // 与写入时使用同一份 DOMPurify 配置。
         // 1. 查缓存
         const cached = await docsRepo.get(id)
         if (cached) {
-          this.current = { meta: cached.meta, html: cached.html }
+          this.current = { meta: cached.meta, html: sanitizeHtml(cached.html) }
           return
         }
         // 2. 拉云端
         const doc = await fetchDoc(id)
-        this.current = doc
+        const cleanHtml = sanitizeHtml(doc.html)
+        this.current = { meta: doc.meta, html: cleanHtml }
         await docsRepo.put({
           id: doc.meta.id,
-          html: doc.html,
+          html: cleanHtml,
           meta: doc.meta,
           cachedAt: Date.now(),
         })

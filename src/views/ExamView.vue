@@ -6,6 +6,7 @@ import { useSubjectsStore } from '@/stores/subjects'
 import { questionsRepo } from '@/db/questions'
 import { examSessionsRepo } from '@/db/examSessions'
 import { shuffle } from '@/utils/shuffle'
+import { buildDefaultQuotas, clampQuota } from '@/utils/quota'
 import QuizRunner from '@/components/QuizRunner.vue'
 import ExamResult from '@/components/ExamResult.vue'
 import ThemedSelect from '@/components/ThemedSelect.vue'
@@ -25,6 +26,8 @@ const restoredSession = ref<ExamSession | null>(null)
 
 const subjectId = ref('')
 const subjectQuestions = ref<Question[]>([])
+/** 科目切换加载序号：快速切换时丢弃过期响应，防止用错科目的题组卷 */
+let loadSeq = 0
 const typeQuotas = ref<Partial<Record<QuestionType, number>>>({})
 const durationMin = ref(30)
 const DEFAULT_EXAM_COUNT = 20
@@ -57,40 +60,22 @@ const totalCount = computed(() =>
   typeStats.value.reduce((sum, item) => sum + Number(typeQuotas.value[item.type] || 0), 0),
 )
 
-function buildDefaultQuotas(stats: typeof typeStats.value) {
-  const quotas: Partial<Record<QuestionType, number>> = {}
-  const totalAvailable = stats.reduce((sum, item) => sum + item.available, 0)
-  let remaining = Math.min(DEFAULT_EXAM_COUNT, totalAvailable)
-  for (const item of stats) quotas[item.type] = 0
-  while (remaining > 0) {
-    let changed = false
-    for (const item of stats) {
-      const current = quotas[item.type] || 0
-      if (current >= item.available) continue
-      quotas[item.type] = current + 1
-      remaining--
-      changed = true
-      if (remaining <= 0) break
-    }
-    if (!changed) break
-  }
-  return quotas
-}
-
 async function loadSubjectQuestions(id: string) {
+  const seq = ++loadSeq
   if (!id) {
     subjectQuestions.value = []
     typeQuotas.value = {}
     return
   }
-  subjectQuestions.value = await questionsRepo.filter({ subjectId: id })
-  typeQuotas.value = buildDefaultQuotas(typeStats.value)
+  const loaded = await questionsRepo.filter({ subjectId: id })
+  if (seq !== loadSeq) return
+  subjectQuestions.value = loaded
+  typeQuotas.value = buildDefaultQuotas<QuestionType>(typeStats.value, DEFAULT_EXAM_COUNT)
 }
 
 function setTypeQuota(type: QuestionType, value: number) {
   const available = typeStats.value.find((item) => item.type === type)?.available || 0
-  const next = Math.max(0, Math.min(available, Math.floor(Number(value)) || 0))
-  typeQuotas.value = { ...typeQuotas.value, [type]: next }
+  typeQuotas.value = { ...typeQuotas.value, [type]: clampQuota(available, value) }
 }
 
 function adjustTypeQuota(type: QuestionType, delta: number) {
@@ -167,7 +152,14 @@ watch(subjectId, (id) => {
 <template>
   <div :class="['page page--wide', started && 'page--running']">
     <div v-if="!started" class="page-head page-head--row">
-      <div class="page-head__left" @click="router.back()">
+      <div
+        class="page-head__left"
+        role="button"
+        tabindex="0"
+        aria-label="返回"
+        @click="router.back()"
+        @keydown.enter="router.back()"
+      >
         <van-icon name="arrow-left" size="20" />
         <h1 class="page-title page-title--sm">考试模式</h1>
       </div>
@@ -471,7 +463,7 @@ watch(subjectId, (id) => {
   border: none;
   border-radius: var(--r-full);
   background: linear-gradient(135deg, var(--brand) 0%, rgb(99, 102, 241) 100%);
-  color: #ffffff;
+  color: var(--on-brand);
   font-size: 15px;
   font-weight: 600;
   cursor: pointer;

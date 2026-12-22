@@ -4,6 +4,7 @@
  */
 
 import { sha256 } from '@/utils/hash'
+import { fetchWithTimeout } from '@/utils/http'
 import type { ParsedImage } from './docx-images'
 
 const JOB_URL = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs'
@@ -15,6 +16,8 @@ export interface PdfParseResult {
   text: string
   html: string
   images: ParsedImage[]
+  /** 解析不完整时的告警（如坏行被跳过、图片下载失败被移除），无则为空数组 */
+  warnings?: string[]
 }
 
 export interface PdfParseProgress {
@@ -50,11 +53,15 @@ async function submitJob(file: File, token: string): Promise<string> {
     }),
   )
 
-  const res = await fetch(JOB_URL, {
-    method: 'POST',
-    headers: { Authorization: `bearer ${token}` },
-    body: form,
-  })
+  const res = await fetchWithTimeout(
+    JOB_URL,
+    {
+      method: 'POST',
+      headers: { Authorization: `bearer ${token}` },
+      body: form,
+    },
+    120000,
+  )
 
   if (!res.ok) {
     const detail = await res.text().catch(() => '')
@@ -75,7 +82,7 @@ async function pollUntilDone(
   for (let i = 0; i < MAX_POLL_COUNT; i++) {
     await sleep(POLL_INTERVAL)
 
-    const res = await fetch(`${JOB_URL}/${jobId}`, {
+    const res = await fetchWithTimeout(`${JOB_URL}/${jobId}`, {
       headers: { Authorization: `bearer ${token}` },
     })
     if (!res.ok) throw new Error(`OCR 状态查询失败 (${res.status})`)
@@ -107,7 +114,7 @@ async function pollUntilDone(
 }
 
 async function fetchResults(jsonlUrl: string): Promise<PdfParseResult> {
-  const res = await fetch(jsonlUrl)
+  const res = await fetchWithTimeout(jsonlUrl, {}, 120000)
   if (!res.ok) throw new Error(`下载 OCR 结果失败 (${res.status})`)
 
   const text = await res.text()
@@ -116,10 +123,26 @@ async function fetchResults(jsonlUrl: string): Promise<PdfParseResult> {
   const allTextParts: string[] = []
   const allImages: ParsedImage[] = []
   const imgTasks: Promise<{ idx: number; hash: string; blob: Blob } | null>[] = []
+  const warnings: string[] = []
   let imgIdx = 0
+  let failedLines = 0
 
   for (const line of lines) {
-    const { result } = JSON.parse(line)
+    // 逐行容错：一行坏 JSONL（截断/空行变体）不应让前面所有页成果全丢
+    let parsed: {
+      result?: {
+        layoutParsingResults?: Array<{
+          markdown?: { text?: string; images?: Record<string, unknown> }
+        }>
+      }
+    }
+    try {
+      parsed = JSON.parse(line) as typeof parsed
+    } catch {
+      failedLines++
+      continue
+    }
+    const { result } = parsed
     if (!result?.layoutParsingResults) continue
 
     for (const layout of result.layoutParsingResults) {
@@ -137,7 +160,7 @@ async function fetchResults(jsonlUrl: string): Promise<PdfParseResult> {
 
           const idx = imgIdx++
           imgTasks.push(
-            fetch(imgUrl as string)
+            fetchWithTimeout(imgUrl as string, {}, 60000)
               .then(async (r) => {
                 if (!r.ok) return null
                 const blob = await r.blob()
@@ -155,6 +178,11 @@ async function fetchResults(jsonlUrl: string): Promise<PdfParseResult> {
 
   // 并行下载所有图片
   const imgResults = await Promise.all(imgTasks)
+  const missingImages = imgResults.filter((r) => !r).length
+  if (failedLines > 0) warnings.push(`${failedLines} 页 OCR 结果损坏，已跳过`)
+  if (missingImages > 0) {
+    warnings.push(`${missingImages} 张图片下载失败，对应题目图示将缺失`)
+  }
   const remap = new Map<number, number>()
   for (const r of imgResults) {
     if (!r) continue
@@ -166,10 +194,12 @@ async function fetchResults(jsonlUrl: string): Promise<PdfParseResult> {
     const nextIdx = remap.get(Number(rawIdx))
     return nextIdx === undefined ? '' : `[IMG_${nextIdx}]`
   })
+  if (warnings.length) console.warn('[pdf-parser]', warnings.join('；'))
   return {
     text: finalText,
     html: finalText,
     images: allImages,
+    warnings,
   }
 }
 

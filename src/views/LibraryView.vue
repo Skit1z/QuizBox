@@ -1,21 +1,19 @@
 <script setup lang="ts">
-import { ref, onMounted, onActivated } from 'vue'
+import { ref, onActivated } from 'vue'
 import { useRouter } from 'vue-router'
 defineOptions({ name: 'LibraryView' })
-import { showConfirmDialog, showSuccessToast } from 'vant'
+import { showConfirmDialog, showFailToast, showSuccessToast } from 'vant'
 import { useSubjectsStore } from '@/stores/subjects'
-import { useAdminStore } from '@/stores/admin'
 import { questionsRepo } from '@/db/questions'
+import { useAdminGuard } from '@/composables/useAdminGuard'
 import AdminDialog from '@/components/AdminDialog.vue'
 import ActionPopover from '@/components/ActionPopover.vue'
 
 const router = useRouter()
 const subjectsStore = useSubjectsStore()
-const adminStore = useAdminStore()
+const { adminStore, showAdminDialog, guardedAction, onAdminVerified } = useAdminGuard()
 const newName = ref('')
 const showAdd = ref(false)
-const showAdminDialog = ref(false)
-const pendingAction = ref<(() => void) | null>(null)
 
 // ===== 编辑科目 =====
 const SUBJECT_COLORS = [
@@ -59,6 +57,11 @@ function openEdit(id: string, name: string, color?: string) {
 }
 
 async function saveEdit() {
+  // sink 复查：弹窗确认时管理员状态可能已被远程改密失效，入口拦截不算数
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限')
+    return
+  }
   const name = editName.value.trim()
   if (!name) return
   await subjectsStore.update(editId.value, { name, color: editColor.value })
@@ -80,11 +83,16 @@ async function loadCounts() {
 }
 
 async function refresh() {
-  await subjectsStore.load()
+  await adminStore.load()
+  await subjectsStore.load(true)
   await loadCounts()
 }
 
 async function addSubject() {
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限')
+    return
+  }
   const name = newName.value.trim()
   if (!name) return
   await subjectsStore.create(name)
@@ -95,40 +103,26 @@ async function addSubject() {
 }
 
 async function removeSubject(id: string, name: string) {
-  await showConfirmDialog({
-    title: '删除科目',
-    message: `确定删除「${name}」及其所有题目？此操作可被同步撤销。`,
-  })
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限')
+    return
+  }
+  try {
+    await showConfirmDialog({
+      title: '删除科目',
+      message: `确定删除「${name}」及其所有题目？此操作可被同步撤销。`,
+    })
+  } catch {
+    return
+  }
   await subjectsStore.remove(id)
   await loadCounts()
   showSuccessToast('已删除')
 }
 
-/** 尝试执行受保护操作，未验证则弹出密码弹窗 */
-function guardedAction(action: () => void) {
-  if (adminStore.canOperate()) {
-    action()
-  } else {
-    pendingAction.value = action
-    showAdminDialog.value = true
-  }
-}
-
-function onAdminVerified() {
-  if (pendingAction.value) {
-    pendingAction.value()
-    pendingAction.value = null
-  }
-}
-
-onMounted(async () => {
-  await adminStore.load()
-  await refresh()
-})
-
-// keep-alive 下重回本页时刷新，避免显示陈旧的科目/题数
+// keep-alive 下 onActivated 覆盖首次挂载并在每次切回时刷新（onMounted 双触发会重复加载）
 onActivated(() => {
-  refresh()
+  void refresh()
 })
 </script>
 
@@ -139,7 +133,7 @@ onActivated(() => {
         <h1 class="page-title">题库</h1>
         <p class="page-sub">{{ subjectsStore.list.length }} 个科目</p>
       </div>
-      <button class="fab" @click="guardedAction(() => (showAdd = true))">
+      <button class="fab" aria-label="新建科目" @click="guardedAction(() => (showAdd = true))">
         <van-icon name="plus" size="18" />
       </button>
     </div>
@@ -148,7 +142,12 @@ onActivated(() => {
       <van-icon name="bookmark-o" size="40" color="var(--text-3)" />
       <p class="empty__title">还没有科目</p>
       <p class="empty__desc">导入 Word 题库或手动新建</p>
-      <van-button type="primary" size="small" round @click="router.push({ name: 'import' })">
+      <van-button
+        type="primary"
+        size="small"
+        round
+        @click="guardedAction(() => router.push({ name: 'import' }))"
+      >
         导入题库
       </van-button>
     </div>
@@ -178,7 +177,7 @@ onActivated(() => {
               "
               @select="(action) => onSelectAction(action, s)"
             >
-              <button type="button" class="card-menu-btn">
+              <button type="button" class="card-menu-btn" aria-label="科目操作">
                 <van-icon name="ellipsis" size="18" />
               </button>
             </ActionPopover>
@@ -241,7 +240,7 @@ onActivated(() => {
   border-radius: var(--r-full);
   border: none;
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -282,7 +281,7 @@ onActivated(() => {
   width: 44px;
   height: 44px;
   border-radius: var(--r-md);
-  color: #fff;
+  color: var(--on-brand);
   font-weight: 700;
   font-size: 18px;
   display: flex;
@@ -304,8 +303,8 @@ onActivated(() => {
   margin-top: 2px;
 }
 .card-menu-btn {
-  width: 32px;
-  height: 32px;
+  width: 40px;
+  height: 40px;
   border: none;
   background: transparent;
   color: var(--text-3);

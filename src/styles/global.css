@@ -17,7 +17,12 @@
   --border: #f0f1f3;
   --border-strong: #e5e6eb;
   --success: #00b42a;
+  --success-rgb: 0, 180, 42;
   --danger: #f53f3f;
+  --danger-rgb: 245, 63, 63;
+  /* 彩色背景（品牌色/主按钮）上的前景文字：与主题无关恒为白色，
+     不能用 --surface（暗色主题下表面是深色，白底深字会反转） */
+  --on-brand: #ffffff;
   --warning: #ff7d00;
 
   /* 间距尺度（8px 栅格） */

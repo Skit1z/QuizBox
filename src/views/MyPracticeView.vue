@@ -38,9 +38,14 @@ function answeredCount(session: ExamSession) {
 
 async function load() {
   loading.value = true
-  await subjectsStore.load()
-  sessions.value = await examSessionsRepo.listInProgressPractice()
-  loading.value = false
+  try {
+    await subjectsStore.load()
+    sessions.value = await examSessionsRepo.listInProgressPractice()
+  } catch {
+    sessions.value = []
+  } finally {
+    loading.value = false
+  }
 }
 
 function resume(session: ExamSession) {
@@ -48,10 +53,14 @@ function resume(session: ExamSession) {
 }
 
 async function abandon(session: ExamSession) {
-  await showConfirmDialog({
-    title: '放弃自测',
-    message: '确定移除这次未完成自测？已保存的答案不会再显示在“我的自测”中。',
-  })
+  try {
+    await showConfirmDialog({
+      title: '放弃自测',
+      message: '确定移除这次未完成自测？已保存的答案不会再显示在“我的自测”中。',
+    })
+  } catch {
+    return
+  }
   await examSessionsRepo.abandon(session.id)
   showSuccessToast('已移除')
   await load()
@@ -63,7 +72,14 @@ onMounted(load)
 <template>
   <div class="page">
     <div class="page-head page-head--row">
-      <div class="page-head__left" @click="router.back()">
+      <div
+        class="page-head__left"
+        role="button"
+        tabindex="0"
+        aria-label="返回"
+        @click="router.back()"
+        @keydown.enter="router.back()"
+      >
         <van-icon name="arrow-left" size="20" />
         <div>
           <h1 class="page-title page-title--sm">我的自测</h1>
@@ -90,7 +106,13 @@ onMounted(load)
 
     <div v-else class="session-list">
       <div v-for="session in sessions" :key="session.id" class="session-card card">
-        <div class="session-card__main" @click="resume(session)">
+        <div
+          class="session-card__main"
+          role="button"
+          tabindex="0"
+          @click="resume(session)"
+          @keydown.enter="resume(session)"
+        >
           <div class="session-card__title">{{ subjectName(session) }}</div>
           <div class="session-card__meta">
             {{ answeredCount(session) }} / {{ session.questionIds.length }} 已作答
@@ -132,7 +154,7 @@ onMounted(load)
   border-radius: var(--r-full);
   border: none;
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   display: flex;
   align-items: center;
   justify-content: center;

@@ -24,6 +24,7 @@ import ThemedSelect from '@/components/ThemedSelect.vue'
 import type { SelectOption } from '@/components/ThemedSelect.vue'
 import AdminDialog from '@/components/AdminDialog.vue'
 import { useAdminStore } from '@/stores/admin'
+import { fmtSize } from '@/utils/format'
 import { QUESTION_TYPE_LABELS, type QuestionType } from '@/types'
 
 defineOptions({ name: 'ImportView' })
@@ -46,6 +47,14 @@ const parseError = ref('')
 type ParsedItem = ParsedQuestion & { uid: string }
 
 const parsed = ref<ParsedItem[]>([])
+/**
+ * 预览渲染上限：大文件数百至上千题时全量渲染每题卡片（含多个输入控件位）会长卡。
+ * 只渲染前 N 项（切片与原数组同序同索引，编辑/移除逻辑不变），点「加载更多」逐批放开；
+ * 每次新解析赋值时重置为首批。
+ */
+const PREVIEW_BATCH = 100
+const previewLimit = ref(PREVIEW_BATCH)
+const visibleParsed = computed(() => parsed.value.slice(0, previewLimit.value))
 const images: ParsedImage[] = []
 const pdfProgress = ref('')
 const editingUid = ref<string | null>(null)
@@ -294,6 +303,7 @@ async function doParse() {
         parsed.value = withUids(
           prioritizeReviewQuestions(working.filter(isRenderableQuestion), aiCandidates),
         )
+        previewLimit.value = PREVIEW_BATCH
       }
       return
     }
@@ -312,6 +322,7 @@ async function doParse() {
         : '未能识别出题目，配置 AI 接口可自动解析不确定的内容'
     } else {
       parsed.value = withUids(cleaned)
+      previewLimit.value = PREVIEW_BATCH
       step.value = 3
     }
   } catch (e: any) {
@@ -413,6 +424,12 @@ function removeParsed(uid: string) {
 }
 
 async function saveAll() {
+  // sink 复查：入口弹窗后管理员状态可能变化（加载竞态/远程改密使登录失效），落库前再查一次
+  if (!adminStore.canOperate()) {
+    showFailToast('无管理员权限，请先验证管理密码')
+    showAdminDialog.value = true
+    return
+  }
   if (saving.value) return
   if (parsed.value.length === 0) {
     showFailToast('没有可导入的题目')
@@ -534,12 +551,6 @@ async function doSave() {
   router.replace({ name: 'subject-detail', params: { subjectId } })
 }
 
-function fmtSize(bytes: number): string {
-  if (bytes < 1024) return bytes + ' B'
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  return (bytes / 1024 / 1024).toFixed(1) + ' MB'
-}
-
 onMounted(async () => {
   await adminStore.load()
   // 未通过管理员验证时弹出密码弹窗
@@ -568,7 +579,14 @@ function onAdminDialogClose() {
   <div class="page">
     <!-- 头部 -->
     <div class="page-head page-head--row">
-      <div class="page-head__left" @click="router.back()">
+      <div
+        class="page-head__left"
+        role="button"
+        tabindex="0"
+        aria-label="返回"
+        @click="router.back()"
+        @keydown.enter="router.back()"
+      >
         <van-icon name="arrow-left" size="20" />
         <h1 class="page-title page-title--sm">导入题库</h1>
       </div>
@@ -732,7 +750,7 @@ function onAdminDialogClose() {
       <!-- 题目列表 -->
       <div class="preview-list">
         <van-swipe-cell
-          v-for="(p, i) in parsed"
+          v-for="(p, i) in visibleParsed"
           :key="p.uid"
           class="swipe-card"
           :class="{ 'swipe-card--low': (p.confidence ?? 1) < 0.6 }"
@@ -867,6 +885,16 @@ function onAdminDialogClose() {
           </template>
         </van-swipe-cell>
       </div>
+      <van-button
+        v-if="visibleParsed.length < parsed.length"
+        block
+        plain
+        size="small"
+        style="margin-top: var(--sp-3)"
+        @click="previewLimit += PREVIEW_BATCH"
+      >
+        加载更多（{{ visibleParsed.length }} / {{ parsed.length }}）
+      </van-button>
     </div>
 
     <AdminDialog
@@ -927,7 +955,7 @@ function onAdminDialogClose() {
 }
 .stepper__node--current {
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
 }
 .stepper__label {
   font-size: 13px;
@@ -1194,7 +1222,7 @@ function onAdminDialogClose() {
   margin-bottom: var(--sp-2);
 }
 .chip--danger {
-  background: rgba(245, 63, 63, 0.1);
+  background: rgba(var(--danger-rgb), 0.1);
   color: var(--danger);
 }
 .q-item__idx {
@@ -1382,7 +1410,7 @@ function onAdminDialogClose() {
   border: none;
   border-radius: var(--r-sm);
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;

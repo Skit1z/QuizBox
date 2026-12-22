@@ -49,7 +49,9 @@ function stripOptionLetter(text: string): string {
 }
 
 export function sanitizeParsed(q: ParsedQuestion): ParsedQuestion | null {
-  const stem = (q.stem || '').trim()
+  // AI 返回的运行时结构未做类型收敛：题干为数字/对象时 .trim 不存在会抛 TypeError
+  // 并整批丢弃修复结果。非字符串题干直接判无效（上层保留规则候选，不连坐整批）。
+  const stem = typeof q.stem === 'string' ? q.stem.trim() : ''
   if (!stem) return null
 
   const options =
@@ -190,8 +192,13 @@ async function callRepairBatch(
       repaired.set(idx, null)
       continue
     }
-    const merged = mergeRepair(item.candidate, diff)
-    if (merged) repaired.set(idx, merged)
+    // 逐项 try：单题坏数据（类型错误等）不应让整批修复结果丢失
+    try {
+      const merged = mergeRepair(item.candidate, diff)
+      if (merged) repaired.set(idx, merged)
+    } catch (e) {
+      console.warn('[importer] single repair item failed', idx, e)
+    }
   }
 
   return repaired
@@ -208,6 +215,23 @@ export async function repairWithAI(
 ): Promise<Map<number, ParsedQuestion | null>> {
   const repaired = new Map<number, ParsedQuestion | null>()
   if (items.length === 0) return repaired
+
+  // parseCache 淘汰：此前只增不减，且规则解析器升级后旧缓存仍命中回放旧候选。
+  // 每次修复前删 30 天前条目并把总量压到 500 条内（失败不影响主流程）。
+  try {
+    const cutoff = Date.now() - 30 * 24 * 3600 * 1000
+    await db.parseCache.where('createdAt').below(cutoff).delete()
+    const total = await db.parseCache.count()
+    if (total > 500) {
+      const oldest = await db.parseCache
+        .orderBy('createdAt')
+        .limit(total - 500)
+        .toArray()
+      await db.parseCache.bulkDelete(oldest.map((r) => r.hash))
+    }
+  } catch {
+    // 缓存淘汰失败不阻塞修复
+  }
 
   const misses: RepairWorkItem[] = []
   await Promise.all(

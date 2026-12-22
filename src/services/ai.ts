@@ -1,4 +1,5 @@
 import { useSettingsStore } from '@/stores/settings'
+import { fetchWithTimeout } from '@/utils/http'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -93,7 +94,7 @@ export async function chatJson<T = any>(
         },
         { role: 'user', content: raw },
       ],
-      { jsonMode: true, temperature: 0, maxTokens: opts.maxTokens },
+      { jsonMode: true, temperature: 0, maxTokens: opts.maxTokens, timeoutMs: opts.timeoutMs },
     )
     return parseJsonPayload<T>(fixed)
   }
@@ -126,19 +127,23 @@ export async function testConnection(config: {
   if (!config.model) throw new Error('请先选择/填写模型')
 
   const url = config.baseUrl.replace(/\/$/, '') + '/chat/completions'
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.apiKey}`,
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages: [{ role: 'user', content: '请回复"OK"两个字' }],
+        temperature: 0,
+        max_tokens: 16,
+      }),
     },
-    body: JSON.stringify({
-      model: config.model,
-      messages: [{ role: 'user', content: '请回复"OK"两个字' }],
-      temperature: 0,
-      max_tokens: 16,
-    }),
-  })
+    30000,
+  )
 
   if (!res.ok) {
     const txt = await res.text().catch(() => '')

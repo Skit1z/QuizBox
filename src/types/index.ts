@@ -130,6 +130,15 @@ export interface ExamSession {
   answers: Record<string, string | string[]>
   score: number | null
   status: ExamStatus
+  /**
+   * 主观题已记录的评分防重状态（恢复会话时回填，防重复写 attempts/错题本）。
+   * 旧存量会话无此字段，恢复时按空处理。
+   */
+  subjective?: {
+    aiResult?: Record<string, { score: number; feedback: string }>
+    selfRating?: Record<string, number>
+    recordedSubjective?: string[]
+  }
 }
 
 export interface Attachment {

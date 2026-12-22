@@ -110,7 +110,7 @@ export default defineConfig({
     },
   },
   server: {
-    host: true,
+    // 不再 host:true 暴露局域网：默认仅本机访问，开发服务器不经意暴露时服务同源凭据面
     port: 5173,
   },
 })

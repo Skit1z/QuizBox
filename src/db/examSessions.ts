@@ -17,14 +17,27 @@ export const examSessionsRepo = {
     return s
   },
 
-  async updateAnswers(id: string, answers: Record<string, string | string[]>): Promise<void> {
-    await db.examSessions.update(id, { answers })
+  async updateAnswers(
+    id: string,
+    answers: Record<string, string | string[]> | undefined,
+    subjective?: ExamSession['subjective'],
+  ): Promise<void> {
+    // 状态守卫：已结束/已废弃的会话不接受答案回写（防双标签页互相覆盖）
+    const current = await db.examSessions.get(id)
+    if (!current || current.status !== 'in_progress') return
+    await db.examSessions.update(id, {
+      ...(answers !== undefined ? { answers } : {}),
+      ...(subjective !== undefined ? { subjective } : {}),
+    })
   },
 
   async finish(
     id: string,
     opts: { answers: Record<string, string | string[]>; score: number | null; status?: ExamStatus },
   ): Promise<void> {
+    // 状态守卫：仅进行中可终结，防止已 abandoned 的会话被再次覆盖分数/状态
+    const current = await db.examSessions.get(id)
+    if (!current || current.status !== 'in_progress') return
     await db.examSessions.update(id, {
       answers: opts.answers,
       score: opts.score,

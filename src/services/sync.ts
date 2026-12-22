@@ -1,6 +1,7 @@
 import { db, isDeleted } from '@/db'
 import { useSettingsStore } from '@/stores/settings'
 import { debounce } from '@/utils/debounce'
+import { fetchWithTimeout } from '@/utils/http'
 import { sha256 } from '@/utils/hash'
 import type {
   SyncRecord,
@@ -52,6 +53,42 @@ interface BankSnapshotMeta {
 }
 
 let bankSyncing: Promise<BankSyncResult> | null = null
+/** 同步进行中又被触发时置位，为 true 时本轮结束后自动尾随重跑一轮，
+ *  不吞掉同步期间的新编辑（否则要等下一次偶然触发才上云）。 */
+let bankSyncDirty = false
+/** 拉取合并时本地在 updatedAt 平局中胜出的记录数（需强制推送检测，否则云端版本不更新） */
+let tieWinDirty = false
+
+/**
+ * LWW 比较：updatedAt 大者胜；平局用内容 JSON 字典序做确定性裁决，
+ * 两端一致、与拉/推方向无关（旧 `>=` 让远端在平局无条件覆盖本地未推送编辑）。
+ * 本地胜出（返回 false）时由调用方登记 tieWinDirty 触发强制推送检测。
+ */
+function isRemoteNewer(remote: SyncRecord, local: SyncRecord): boolean {
+  const rt = remote.updatedAt || 0
+  const lt = local.updatedAt || 0
+  if (rt !== lt) return rt > lt
+  return JSON.stringify(remote) >= JSON.stringify(local)
+}
+
+/** 记录的合法性（云端坏数据防御）：字段类型不对的行跳过而非毒化整片合并 */
+function isValidQuestionRow(r: unknown, subjectId: string): r is Question {
+  if (!r || typeof r !== 'object') return false
+  const q = r as Question
+  return (
+    typeof q.id === 'string' &&
+    typeof q.stem === 'string' &&
+    typeof q.updatedAt === 'number' &&
+    q.subjectId === subjectId
+  )
+}
+
+function isValidSyncRow(r: unknown): boolean {
+  if (!r || typeof r !== 'object') return false
+  return (
+    'id' in r && typeof r.id === 'string' && 'updatedAt' in r && typeof r.updatedAt === 'number'
+  )
+}
 
 export interface BankSyncResult {
   pulled: number
@@ -103,18 +140,31 @@ async function getLastBankSyncAt(): Promise<number> {
 // ----- 远端请求 -----
 
 async function fetchRemoteManifest(): Promise<BankManifest | null> {
-  const res = await fetch(`${bankEndpoint()}?manifest=1`, { headers: bankAuthHeaders() })
+  const res = await fetchWithTimeout(`${bankEndpoint()}?manifest=1`, {
+    headers: bankAuthHeaders(),
+  })
   if (!res.ok) throw new Error(`manifest 拉取失败：${await readErrorMessage(res)} (${res.status})`)
   const data = await res.json().catch(() => null)
   return data?.manifest || null
 }
 
-async function fetchShard(path: string): Promise<QuestionShard> {
-  const res = await fetch(`${bankEndpoint()}?shard=${encodeURIComponent(path)}`, {
+async function fetchShard(path: string, expectedHash?: string): Promise<QuestionShard> {
+  const res = await fetchWithTimeout(`${bankEndpoint()}?shard=${encodeURIComponent(path)}`, {
     headers: bankAuthHeaders(),
   })
   if (!res.ok) throw new Error(`分片拉取失败：${await readErrorMessage(res)} (${res.status})`)
-  return (await res.json()) as QuestionShard
+  const shard = (await res.json()) as QuestionShard
+  // 按清单哈希验算分片内容：服务端「先写内容后写清单」的崩溃窗口会让
+  // 清单 hash 与 Blob 内容背离，不验算时各设备按旧 hash 跳过拉取、与云端永久分叉。
+  // 不符时清除本地 manifest 缓存并抛错，下轮将全量重拉。
+  if (expectedHash) {
+    const actual = await sha256(JSON.stringify(shard))
+    if (actual !== expectedHash) {
+      await db.syncMeta.delete(MANIFEST_KEY)
+      throw new Error(`分片哈希校验失败：${path}（已清除本地清单缓存，下轮将全量重拉）`)
+    }
+  }
+  return shard
 }
 
 async function putShards(body: {
@@ -124,18 +174,45 @@ async function putShards(body: {
   shards?: Array<{ path: string; content: QuestionShard }>
   deletePaths?: string[]
 }): Promise<BankManifest> {
-  const res = await fetch(bankEndpoint(), {
-    method: 'PUT',
-    headers: { ...bankAuthHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
+  const res = await fetchWithTimeout(
+    bankEndpoint(),
+    {
+      method: 'PUT',
+      headers: { ...bankAuthHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    60000,
+  )
   if (!res.ok) {
-    const err = new Error(`推送失败：${await readErrorMessage(res)} (${res.status})`)
-    ;(err as any).status = res.status
+    const err = new Error(`推送失败：${await readErrorMessage(res)} (${res.status})`) as Error & {
+      status?: number
+    }
+    err.status = res.status
     throw err
   }
   const data = await res.json()
-  return data.manifest as BankManifest
+  const manifest = data.manifest as BankManifest
+  // 服务端 Read-Check-Write 竞态复查：对方在我们 PUT 期间写了清单，
+  // 本次推送的分片条目可能已被对方清单覆盖丢失（表面 200，实际未上云）。
+  // PUT 后多拉一次清单（~1KB）核对条目哈希，不在则按 409 抛给重试层合并重推。
+  if (body.shards?.length) {
+    const after = await fetchRemoteManifest().catch(() => null)
+    if (after) {
+      const byPath = new Map(after.shards.map((s) => [s.path, s.hash]))
+      for (const s of body.shards) {
+        const expected = await sha256(JSON.stringify(s.content))
+        if (byPath.get(s.path) !== expected) {
+          const err = new Error(`推送条目丢失：${s.path}（疑似并发覆盖，按冲突重试）`) as Error & {
+            status?: number
+          }
+          err.status = 409
+          throw err
+        }
+      }
+      return after
+    }
+  }
+  return manifest
 }
 
 /**
@@ -159,20 +236,29 @@ async function putShardsWithRetry(
     if (!hasChanges) return remote
     try {
       return await putShards(body)
-    } catch (e: any) {
-      if (e?.status !== 409 || attempt === maxAttempts - 1) throw e
+    } catch (e: unknown) {
+      const status =
+        e && typeof e === 'object' && 'status' in e && typeof e.status === 'number'
+          ? e.status
+          : undefined
+      if (status !== 409 || attempt === maxAttempts - 1) throw e
       // 409：远端被其他设备更新 → 重拉 manifest，合并新增/变化的 meta 与分片，再基于最新状态重试
       const fresh = await fetchRemoteManifest()
       if (fresh) {
         if (isMetaChanged(base, fresh)) {
-          const metaRes = await fetch(
+          const metaRes = await fetchWithTimeout(
             `${bankEndpoint()}?shard=${encodeURIComponent(fresh.meta.path)}`,
             { headers: bankAuthHeaders() },
           )
-          if (metaRes.ok) await mergeMetaToLocal((await metaRes.json()) as MetaShard)
+          if (metaRes.ok) {
+            await mergeMetaToLocal(
+              (await metaRes.json()) as MetaShard,
+              new Set((base?.shards ?? []).map((s) => s.subjectId)),
+            )
+          }
         }
         for (const entry of diffManifestShards(base, fresh)) {
-          const shard = await fetchShard(entry.path).catch(() => null)
+          const shard = await fetchShard(entry.path, entry.hash).catch(() => null)
           if (shard) await mergeShardToLocal(shard)
         }
       }
@@ -233,31 +319,39 @@ function splitIntoShards(subjectId: string, questions: Record<string, Question>)
   const sorted = Object.values(questions).sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
   const shards: QuestionShard[] = []
   let current: Record<string, Question> = {}
+  // 分片骨架（空 questions 时）的字节数，作为增量估算的基数；
+  // 逐题只测一次单题 JSON 累加估算整片大小，避免每加一题全量展开+整片序列化（O(n²)）。
+  const overhead =
+    new Blob([JSON.stringify({ subjectId, index: 0, questions: {} } satisfies QuestionShard)])
+      .size - 2 // 减 {} 的两个字符，逐题以「"id":q」条目计入
+  let currentSize = overhead
+  let currentCount = 0
 
   const flush = (index: number) => {
-    if (Object.keys(current).length > 0) {
+    if (currentCount > 0) {
       shards.push({ subjectId, index, questions: { ...current } })
       current = {}
+      currentSize = overhead
+      currentCount = 0
     }
   }
 
   let index = 0
   for (const q of sorted) {
-    const trial = { ...current, [q.id]: q }
-    const trialSize = new Blob([
-      JSON.stringify({ subjectId, index, questions: trial } satisfies QuestionShard),
-    ]).size
-    if (trialSize > SHARD_MAX_BYTES && Object.keys(current).length > 0) {
+    const entrySize =
+      new Blob([JSON.stringify(q)]).size + JSON.stringify(q.id).length + 1 /*冒号*/ + 1 /*逗号*/
+    if (entrySize + overhead > SHARD_MAX_BYTES) {
+      throw new Error(
+        `题目「${(q.stem || '').slice(0, 30)}…」(${q.id}) 超过单分片 250KB 限制，请压缩题干内容或拆分附件`,
+      )
+    }
+    if (currentCount > 0 && currentSize + entrySize > SHARD_MAX_BYTES) {
       flush(index)
       index++
     }
-    const singleSize = new Blob([
-      JSON.stringify({ subjectId, index, questions: { [q.id]: q } } satisfies QuestionShard),
-    ]).size
-    if (singleSize > SHARD_MAX_BYTES) {
-      throw new Error(`题目 ${q.id} 超过单分片 250KB 限制，请压缩题干内容`)
-    }
     current[q.id] = q
+    currentSize += entrySize
+    currentCount++
   }
   flush(index)
   return shards
@@ -307,7 +401,14 @@ async function exportMetaShard(forceSyncToken?: string): Promise<MetaShard> {
 async function exportSubjectQuestions(subjectId: string): Promise<Record<string, any>> {
   const rows = await db.questions.where('subjectId').equals(subjectId).toArray()
   const map: Record<string, any> = {}
-  for (const q of rows) map[q.id] = q
+  const now = Date.now()
+  for (const q of rows) {
+    // 墓碑清理：删除标记超过 90 天的题目不再导出上云，避免分片被死记录撑大逼近 250KB。
+    // 代价：90 天未拉取过该删除的离线设备可能把存活副本重新推上云（复活）——
+    // 个人低频多设备场景可接受；本地 tombstone 本身保留，不影响本机判定。
+    if (isDeleted(q.deletedAt) && now - q.deletedAt > 90 * 24 * 3600 * 1000) continue
+    map[q.id] = q
+  }
   return map
 }
 
@@ -315,45 +416,71 @@ async function exportSubjectQuestions(subjectId: string): Promise<Record<string,
 
 /** 逐条 last-write-wins 合并远端分片到本地 */
 async function mergeShardToLocal(shard: QuestionShard): Promise<number> {
-  const rows = Object.values(shard.questions)
+  const allRows = Object.values(shard.questions)
+  // 坏行跳过并告警：单行类型错误不应让整片 bulkPut 抛错、每轮同步反复失败同一坏分片。
+  const rows = allRows.filter((r) => isValidQuestionRow(r, shard.subjectId))
+  if (rows.length !== allRows.length) {
+    console.warn(
+      `[bank-sync] 分片含 ${allRows.length - rows.length} 条不合法题目记录，已跳过（${shard.subjectId}）`,
+    )
+  }
   if (!rows.length) return 0
   const ids = rows.map((r) => r.id)
   const existing = await db.questions.bulkGet(ids)
   let pulled = 0
-  const toPut: any[] = []
+  const toPut: Question[] = []
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]
     const ex = existing[i]
-    if (!ex || (r.updatedAt || 0) >= (ex.updatedAt || 0)) {
+    if (!ex || isRemoteNewer(r, ex)) {
       toPut.push(r)
       pulled++
+    } else if (ex && (r.updatedAt || 0) === (ex.updatedAt || 0)) {
+      // 平局本地胜出：云端版本与本地不一致，后续需强制推送检测把本地胜出版推上云
+      tieWinDirty = true
     }
   }
   if (toPut.length) await db.questions.bulkPut(toPut)
   return pulled
 }
 
-/** 合并远端 meta（subjects/chapters）到本地，逐条 last-write-wins */
-async function mergeMetaToLocal(meta: MetaShard): Promise<number> {
+/**
+ * 合并远端 meta（subjects/chapters）到本地，逐条 last-write-wins。
+ * @param prevCloudSubjectIds 上轮本地缓存 manifest 中的科目集合：
+ * 孤儿清理只清理「曾在云端 manifest 中出现、现被云端删除」的科目，避免时钟回拨时误杀本机新建科目。
+ */
+async function mergeMetaToLocal(
+  meta: MetaShard,
+  prevCloudSubjectIds?: Set<string>,
+): Promise<number> {
   let pulled = 0
-  const subjects = Object.values(meta.subjects || {})
+  const rawSubjects = Object.values(meta.subjects || {})
+  const rawChapters = Object.values(meta.chapters || {})
+  const subjects = rawSubjects.filter(isValidSyncRow)
+  const chapters = rawChapters.filter(isValidSyncRow)
+  if (subjects.length !== rawSubjects.length || chapters.length !== rawChapters.length) {
+    console.warn('[bank-sync] meta 含不合法记录，已跳过坏行')
+  }
   if (subjects.length) {
-    const existing = await db.subjects.bulkGet(subjects.map((s: any) => s.id))
-    const toPut = subjects.filter((r: any, i: number) => {
+    const existing = await db.subjects.bulkGet(subjects.map((s) => s.id))
+    const toPut = subjects.filter((r, i) => {
       const ex = existing[i]
-      return !ex || (r.updatedAt || 0) >= (ex.updatedAt || 0)
+      if (!ex || isRemoteNewer(r, ex)) return true
+      if ((r.updatedAt || 0) === (ex.updatedAt || 0)) tieWinDirty = true
+      return false
     })
     if (toPut.length) {
       await db.subjects.bulkPut(toPut)
       pulled += toPut.length
     }
   }
-  const chapters = Object.values(meta.chapters || {})
   if (chapters.length) {
-    const existing = await db.chapters.bulkGet(chapters.map((c: any) => c.id))
-    const toPut = chapters.filter((r: any, i: number) => {
+    const existing = await db.chapters.bulkGet(chapters.map((c) => c.id))
+    const toPut = chapters.filter((r, i) => {
       const ex = existing[i]
-      return !ex || (r.updatedAt || 0) >= (ex.updatedAt || 0)
+      if (!ex || isRemoteNewer(r, ex)) return true
+      if ((r.updatedAt || 0) === (ex.updatedAt || 0)) tieWinDirty = true
+      return false
     })
     if (toPut.length) {
       await db.chapters.bulkPut(toPut)
@@ -362,8 +489,9 @@ async function mergeMetaToLocal(meta: MetaShard): Promise<number> {
   }
   // 云端权威：清理「别处已删、tombstone 已被清理」的孤儿题库。
   // 本地存活、但云端 meta 完全不存在的 subject：
-  //   - updatedAt ≤ lastBankSyncAt → 曾经成功上过云、之后本机未改动 → 判定为远端已删 → 本地软删 + 级联
-  //   - updatedAt > lastBankSyncAt → 本机新建/刚改尚未推送 → 保留，等下一轮推送
+  //   - updatedAt ≤ lastBankSyncAt 且曾出现在上轮云端 manifest → 判定远端已删 → 本地软删 + 级联
+  //   - 其余（本机新建未推送 / 从未上云 / 时钟回拨）→ 保留，等下一轮推送
+  // 限定域是「曾经上云」的科目（prevCloudSubjectIds），无此证据时不清理。
   // 软删而非硬删：下一轮推送会把这些 tombstone 重新带上云，传播给其它漏掉删除的旧设备。
   const cloudSubjectIds = new Set(Object.keys(meta.subjects || {}))
   const lastSync = await getLastBankSyncAt()
@@ -371,7 +499,10 @@ async function mergeMetaToLocal(meta: MetaShard): Promise<number> {
   const orphanIds = localSubjects
     .filter(
       (s) =>
-        !isDeleted(s.deletedAt) && !cloudSubjectIds.has(s.id) && (s.updatedAt || 0) <= lastSync,
+        !isDeleted(s.deletedAt) &&
+        !cloudSubjectIds.has(s.id) &&
+        prevCloudSubjectIds?.has(s.id) &&
+        (s.updatedAt || 0) <= lastSync,
     )
     .map((s) => s.id)
   if (orphanIds.length) {
@@ -413,9 +544,11 @@ interface ChangedShard {
 
 async function detectLocalChanges(
   remoteManifest: BankManifest | null,
+  forceFullScan = false,
 ): Promise<{ meta: MetaShard | null; shards: ChangedShard[]; deletePaths: string[] }> {
   // 云端尚未初始化时必须全量扫描，不能沿用其它部署留下的本地同步水位。
-  const lastSync = remoteManifest ? await getLastBankSyncAt() : 0
+  // forceFullScan：平局本地胜出时水位已跨过对局记录，须全量扫描谁还没上云，就靠分片 hash 比对兜底。
+  const lastSync = forceFullScan ? 0 : remoteManifest ? await getLastBankSyncAt() : 0
   const result: { meta: MetaShard | null; shards: ChangedShard[]; deletePaths: string[] } = {
     meta: null,
     shards: [],
@@ -437,7 +570,13 @@ async function detectLocalChanges(
   const adminChanged = adminStore.getHash() !== adminStore._remoteHash
 
   if (changedSubjects.length || changedChapters.length || adminChanged) {
-    result.meta = await exportMetaShard()
+    const exported = await exportMetaShard()
+    // meta 回推抑制：pull 合并时远端记录保留远端 updatedAt，会再被水位判定为本地变更，
+    // 无脑回推内容相同的 meta 会让服务端白抬 manifest 版本并诱发其它设备 409。
+    // 与远端 meta hash 相同即跳过（题目分片侧已有同样的 hash 比对）。
+    if (!remoteManifest || (await sha256(JSON.stringify(exported))) !== remoteManifest.meta.hash) {
+      result.meta = exported
+    }
   }
 
   // 检查题目变更（按科目）
@@ -510,11 +649,16 @@ export async function syncBank(): Promise<BankSyncResult> {
   const s = useSettingsStore()
   if (!s.loaded) await s.load()
   if (!s.bankSync.enabled) return { pulled: 0, pushed: 0, ok: false }
-  if (bankSyncing) return bankSyncing
+  if (bankSyncing) {
+    // 本轮在途时又被触发：登记尾随重跑，本轮结束自动再跑一轮，不吞触发
+    bankSyncDirty = true
+    return bankSyncing
+  }
 
   bankSyncing = (async () => {
     // 成功后只能推进到同步开始前，避免同步过程中产生的本地写入被水位跨过去。
     const syncUpperBound = Date.now() - 1
+    let pushFailed = false
     try {
       // 1. 拉取远端 manifest
       let remoteManifest = await fetchRemoteManifest()
@@ -556,7 +700,7 @@ export async function syncBank(): Promise<BankSyncResult> {
       let forceSyncToken = ''
       let shouldForcePull = false
       if (isMetaChanged(localManifest, remoteManifest)) {
-        const metaRes = await fetch(
+        const metaRes = await fetchWithTimeout(
           `${bankEndpoint()}?shard=${encodeURIComponent(remoteManifest.meta.path)}`,
           {
             headers: bankAuthHeaders(),
@@ -566,7 +710,10 @@ export async function syncBank(): Promise<BankSyncResult> {
           const meta = (await metaRes.json()) as MetaShard
           forceSyncToken = meta.forceSyncToken || ''
           shouldForcePull = !!forceSyncToken && forceSyncToken !== (await getForceSyncAck())
-          pulled += await mergeMetaToLocal(meta)
+          pulled += await mergeMetaToLocal(
+            meta,
+            new Set((localManifest?.shards ?? []).map((s) => s.subjectId)),
+          )
         }
       }
       if (shouldForcePull) {
@@ -575,7 +722,7 @@ export async function syncBank(): Promise<BankSyncResult> {
 
       const changedShards = diffManifestShards(localManifest, remoteManifest)
       for (const entry of changedShards) {
-        const shard = await fetchShard(entry.path)
+        const shard = await fetchShard(entry.path, entry.hash)
         pulled += await mergeShardToLocal(shard)
         shardsPulled++
       }
@@ -591,6 +738,7 @@ export async function syncBank(): Promise<BankSyncResult> {
       const hasLocalChanges =
         lastSync === 0 ||
         adminChanged ||
+        tieWinDirty ||
         (await Promise.all([
           db.subjects.where('updatedAt').above(lastSync).count(),
           db.chapters.where('updatedAt').above(lastSync).count(),
@@ -605,7 +753,7 @@ export async function syncBank(): Promise<BankSyncResult> {
         try {
           const result = await putShardsWithRetry(
             async (remote) => {
-              const changes = await detectLocalChanges(remote)
+              const changes = await detectLocalChanges(remote, tieWinDirty)
               const hasChanges = !!(
                 changes.shards.length ||
                 changes.meta ||
@@ -635,6 +783,7 @@ export async function syncBank(): Promise<BankSyncResult> {
           // 重试仍冲突/失败：保留已拉取的合并结果，但不能推进 lastBankSyncAt。
           // 否则本地未推送成功的 updatedAt 会被下一轮同步跳过。
           console.warn('[bank-sync] push failed after retries', e?.message)
+          pushFailed = true
           pushError = e?.message || '云端推送失败'
           pushed = 0
           shardsPushed = 0
@@ -659,10 +808,16 @@ export async function syncBank(): Promise<BankSyncResult> {
         shardsPushed,
       }
     } catch (e: any) {
+      pushFailed = true
       console.warn('[bank-sync] failed', e)
       return { pulled: 0, pushed: 0, ok: false, error: e?.message || '云端同步失败' }
     } finally {
       bankSyncing = null
+      if (!pushFailed) tieWinDirty = false
+      if (bankSyncDirty) {
+        bankSyncDirty = false
+        void syncBank()
+      }
     }
   })()
   return bankSyncing
@@ -673,7 +828,7 @@ export async function testBankSync(config: { key: string }): Promise<BankSnapsho
   const headers: Record<string, string> = config.key
     ? { Authorization: `Bearer ${config.key}` }
     : {}
-  const res = await fetch('/api/bank?meta=1', { headers })
+  const res = await fetchWithTimeout('/api/bank?meta=1', { headers })
   if (res.status === 401) throw new Error('密钥不匹配')
   if (!res.ok) throw new Error(`接口不可用：${await readErrorMessage(res)} (${res.status})`)
   return await res.json().catch(() => {

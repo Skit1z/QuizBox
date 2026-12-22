@@ -1,30 +1,37 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'vant'
+import { useIsDesktop } from '@/composables/useIsDesktop'
 
 const route = useRoute()
 const router = useRouter()
 
-/** 路由切换时的 key，用于强制过渡；tab 页走 keep-alive，不在此列 */
-const routeKey = computed(() => String(route.name) + String(route.params.subjectId || ''))
+/**
+ * 路由切换时的 key，用于强制过渡；tab 页走 keep-alive，不在此列。
+ * 必须含完整 fullPath（含 doc id / query）：只拼 name+subjectId 时，
+ * /docs/1 → /docs/2、practice 不同 query 间前进后退不会重建组件，显示旧内容。
+ */
+const routeKey = computed(() => String(route.fullPath))
 
 /** 需要缓存的页面（tab 主页 + 题库列表），切回时保留滚动与状态 */
 const cachedViews = ['HomeView', 'LibraryView']
 
-const isDesktop = ref(typeof window !== 'undefined' && window.innerWidth >= 768)
-const updateLayout = () => {
-  isDesktop.value = window.innerWidth >= 768
-}
+const isDesktop = useIsDesktop()
 onMounted(() => {
-  window.addEventListener('resize', updateLayout)
-  // 关 tab / 切后台时 flush 待触发的防抖同步，避免 2 分钟窗口内的编辑丢失
+  // 关 tab / 切后台时 flush 待触发的防抖同步，避免 2 分钟窗口内的编辑丢失。
+  // visibilitychange→hidden 在页面仍存活时触发，比 pagehide 更能等到动态 import 完成。
   window.addEventListener('pagehide', flushPendingSync)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', updateLayout)
   window.removeEventListener('pagehide', flushPendingSync)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') void flushPendingSync()
+}
 
 const navItems = [
   { name: 'home', label: '首页', icon: 'wap-home-o' },
@@ -95,21 +102,22 @@ onMounted(async () => {
   <div :class="isDesktop ? 'app-shell app-shell--desktop' : 'app-shell app-shell--mobile'">
     <!-- 桌面端左侧导航 -->
     <aside v-if="isDesktop" class="app-sidebar">
-      <div class="app-sidebar__brand" @click="go('home')">
-        <div class="app-sidebar__brand-icon">
+      <button type="button" class="app-sidebar__brand" @click="go('home')">
+        <span class="app-sidebar__brand-icon">
           <img src="/favicon.svg" alt="" />
-        </div>
+        </span>
         <span>QuizBox</span>
-      </div>
-      <div
+      </button>
+      <button
         v-for="item in navItems"
         :key="item.name"
+        type="button"
         :class="['app-sidebar__item', activeName === item.name && 'app-sidebar__item--active']"
         @click="go(item.name)"
       >
         <van-icon :name="item.icon" size="20" />
         <span>{{ item.label }}</span>
-      </div>
+      </button>
     </aside>
 
     <!-- 主内容区 -->
@@ -138,6 +146,16 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+/* 侧栏导航改用 button 语义后重置默认按钮样式 */
+.app-sidebar__brand,
+.app-sidebar__item {
+  background: none;
+  border: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
 .app-main-mobile {
   min-height: calc(100vh - 50px);
   overscroll-behavior-y: none;

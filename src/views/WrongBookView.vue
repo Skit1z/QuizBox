@@ -9,9 +9,17 @@ import { useSubjectsStore } from '@/stores/subjects'
 import ThemedSelect from '@/components/ThemedSelect.vue'
 import type { SelectOption } from '@/components/ThemedSelect.vue'
 import { QUESTION_TYPE_LABELS, type WrongItem, type Question } from '@/types'
+import { useAdminGuard } from '@/composables/useAdminGuard'
+import AdminDialog from '@/components/AdminDialog.vue'
 
 const router = useRouter()
 const subjectsStore = useSubjectsStore()
+const { showAdminDialog, guardedAction, onAdminVerified } = useAdminGuard()
+/** 渲染上限：防大错题量全量 DOM（每项含卡片与按钮）；可点「加载更多」逐批放开 */
+const RENDER_BATCH = 100
+const renderLimit = ref(RENDER_BATCH)
+/** 加载序号：filter 快速切换时丢弃过期响应 */
+let loadSeq = 0
 
 const items = ref<(WrongItem & { question?: Question })[]>([])
 const filter = ref<'pending' | 'all'>('pending')
@@ -30,15 +38,21 @@ const filteredItems = computed(() => {
   return items.value.filter((item) => item.question?.subjectId === subjectFilter.value)
 })
 
+const visibleItems = computed(() => filteredItems.value.slice(0, renderLimit.value))
+
 const selectedCount = computed(() => selectedIds.value.length)
 
 async function load() {
+  const seq = ++loadSeq
   // pending：仅到期需复习；all：所有未掌握（含未到期）
   const wrongs =
     filter.value === 'pending' ? await wrongBookRepo.listPending() : await wrongBookRepo.listAll()
+  if (seq !== loadSeq) return
   const questions = await questionsRepo.findByIds(wrongs.map((w) => w.questionId))
+  if (seq !== loadSeq) return
   const questionById = new Map(questions.map((question) => [question.id, question]))
   items.value = wrongs.map((wrong) => ({ ...wrong, question: questionById.get(wrong.questionId) }))
+  renderLimit.value = RENDER_BATCH
   selectedIds.value = selectedIds.value.filter((id) =>
     items.value.some((item) => item.questionId === id),
   )
@@ -47,6 +61,7 @@ async function load() {
 watch(filter, load)
 watch(subjectFilter, () => {
   selectedIds.value = []
+  renderLimit.value = RENDER_BATCH
 })
 
 function review(item: WrongItem & { question?: Question }) {
@@ -95,10 +110,19 @@ async function markMastered(id: string) {
 }
 
 async function clearAll() {
-  await showConfirmDialog({ title: '清空', message: '确定把所有错题标记为已掌握？' })
+  try {
+    await showConfirmDialog({ title: '清空', message: '确定把所有错题标记为已掌握？' })
+  } catch {
+    return
+  }
   await wrongBookRepo.markAllMastered()
   showSuccessToast('已清空')
   await load()
+}
+
+/** 全部标记已掌握是批量破坏性操作，走管理员门（单条「已掌握」是学习进度，不设门） */
+function clearAllGuarded() {
+  guardedAction(() => void clearAll())
 }
 
 onMounted(async () => {
@@ -110,7 +134,14 @@ onMounted(async () => {
 <template>
   <div class="page">
     <div class="page-head page-head--row">
-      <div class="page-head__left" @click="router.back()">
+      <div
+        class="page-head__left"
+        role="button"
+        tabindex="0"
+        aria-label="返回"
+        @click="router.back()"
+        @keydown.enter="router.back()"
+      >
         <van-icon name="arrow-left" size="20" />
         <h1 class="page-title page-title--sm">错题本</h1>
       </div>
@@ -163,7 +194,7 @@ onMounted(async () => {
 
       <div class="wrong-list">
         <div
-          v-for="item in filteredItems"
+          v-for="item in visibleItems"
           :key="item.id"
           class="wrong-card card"
           :class="{ 'wrong-card--selected': selectedIds.includes(item.questionId) }"
@@ -200,16 +231,27 @@ onMounted(async () => {
       </div>
 
       <van-button
+        v-if="visibleItems.length < filteredItems.length"
+        block
+        plain
+        size="small"
+        style="margin-top: var(--sp-3)"
+        @click="renderLimit += RENDER_BATCH"
+      >
+        加载更多（{{ visibleItems.length }} / {{ filteredItems.length }}）
+      </van-button>
+      <van-button
         v-if="items.length"
         block
         plain
         size="small"
         style="margin-top: var(--sp-4); color: var(--text-3)"
-        @click="clearAll"
+        @click="clearAllGuarded"
       >
         全部标记已掌握
       </van-button>
     </div>
+    <AdminDialog v-model:show="showAdminDialog" @verified="onAdminVerified" />
   </div>
 </template>
 
@@ -320,7 +362,7 @@ onMounted(async () => {
   margin-bottom: var(--sp-2);
 }
 .chip--danger {
-  background: rgba(245, 63, 63, 0.1);
+  background: rgba(var(--danger-rgb), 0.1);
   color: var(--danger);
 }
 .wrong-card__reason {
