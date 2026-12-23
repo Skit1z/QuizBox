@@ -1,4 +1,5 @@
 import { db, uid, isDeleted } from '@/db'
+import { autoSync } from '@/services/sync'
 import { sm2Next, qualityFromResult } from '@/utils/sm2'
 import type { WrongItem, WrongStatus } from '@/types'
 
@@ -14,7 +15,7 @@ export const wrongBookRepo = {
     selfRating?: number
     reason?: string
   }): Promise<WrongItem | undefined> {
-    return db.transaction('rw', db.wrongBook, async () => {
+    const result = await db.transaction('rw', db.wrongBook, async () => {
       const existing = await db.wrongBook.where('questionId').equals(opts.questionId).first()
       const now = Date.now()
 
@@ -72,6 +73,8 @@ export const wrongBookRepo = {
       }
       return undefined
     })
+    autoSync()
+    return result
   },
 
   /**
@@ -139,6 +142,7 @@ export const wrongBookRepo = {
       status,
       updatedAt: Date.now(),
     })
+    autoSync()
   },
 
   /** 批量更新状态（单次事务，避免 N 次写入）；跳过 tombstone 避免污染同步 */
@@ -153,6 +157,7 @@ export const wrongBookRepo = {
         changes: { status, updatedAt: now },
       })),
     )
+    autoSync()
   },
 
   /** 把所有待复习错题标记为已掌握（单次 modify）；跳过 tombstone 避免污染同步 */
@@ -167,5 +172,6 @@ export const wrongBookRepo = {
         row.status = 'mastered'
         row.updatedAt = now
       })
+    autoSync()
   },
 }

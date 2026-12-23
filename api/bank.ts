@@ -97,6 +97,7 @@ interface BankManifest {
 interface MetaShard {
   subjects: Record<string, any>
   chapters: Record<string, any>
+  wrongBook?: Record<string, any>
   adminPwdHash?: string
   forceSyncToken?: string
 }
@@ -126,6 +127,7 @@ async function blobMeta(manifest: BankManifest | null) {
     tableCounts: {
       subjects: Object.keys(meta?.subjects || {}).length,
       chapters: Object.keys(meta?.chapters || {}).length,
+      wrongBook: Object.keys(meta?.wrongBook || {}).length,
       questions: manifest?.shards.reduce((sum, shard) => sum + shard.count, 0) || 0,
     },
   }
@@ -286,6 +288,25 @@ async function handlePut(req: VercelRequest, res: VercelResponse) {
       if (!isRecord(rec) || rec.id !== key) {
         res.status(400).json({ error: `meta chapter id 与键不一致：${key}` })
         return
+      }
+    }
+    // 错题本随 meta 同步：逐条校验 id 与键一致、updatedAt/questionId 类型正确，
+    // 坏记录同样不得进云端毒化其它设备。
+    if (parsed.meta.wrongBook !== undefined) {
+      if (!isRecord(parsed.meta.wrongBook)) {
+        res.status(400).json({ error: 'meta wrongBook 结构不合法' })
+        return
+      }
+      for (const [key, rec] of Object.entries(parsed.meta.wrongBook)) {
+        if (
+          !isRecord(rec) ||
+          rec.id !== key ||
+          typeof rec.updatedAt !== 'number' ||
+          typeof rec.questionId !== 'string'
+        ) {
+          res.status(400).json({ error: `meta wrongBook 含不合法的记录：${key}` })
+          return
+        }
       }
     }
   }

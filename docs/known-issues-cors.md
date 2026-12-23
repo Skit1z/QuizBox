@@ -1,8 +1,10 @@
 # 待解决：OCR 跨域(CORS)失败
 
-> 状态：**待处理**（已定位根因，未修复）
+> 状态：**网页端已修复**（同源代理 `/api/ocr`，见下）；桌面端 (Tauri) 仍待办（需 `plugin-http`，或配置可达的代理部署地址）。
 > 现象：设置页测试 OCR 时报「网络连接失败」。
-> 影响环境：桌面端 (Tauri) 与 网页端 都受影响。
+> 影响环境：桌面端 (Tauri) 未修复；网页端已走同源代理。
+>
+> 网页端实现：`api/ocr.ts` 转发提交/轮询/结果下载，`Authorization: Bearer BANK_KEY` 管代理鉴权、用户 OCR Token 以 `x-ocr-token` 头转交上游；结果下载地址做 SSRF 防护（仅公网 https）。注意 Vercel 函数请求体上限约 4.5MB，大于该限制的 PDF 在网页端无法上传。桌面端相对路径 `/api/ocr` 不可达，需按下方 Tauri 路线接 `plugin-http` 后统一 `appFetch`。
 
 ---
 

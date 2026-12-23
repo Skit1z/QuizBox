@@ -158,6 +158,8 @@ export interface SyncMeta {
 export interface MetaShard {
   subjects: Record<string, Subject>
   chapters: Record<string, Chapter>
+  /** 错题本（SM-2 进度跨设备同步；旧云端 meta 无此字段，合并时按空处理） */
+  wrongBook?: Record<string, WrongItem>
   /** 管理员密码哈希（SHA-256），跨设备共享；空字符串表示未设置 */
   adminPwdHash?: string
   /** 管理员发出的强制同步令牌；其它设备发现变化后强制拉取远端题库 */

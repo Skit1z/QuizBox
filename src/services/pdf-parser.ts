@@ -1,14 +1,26 @@
 /**
- * PDF 文件解析：调用飞桨 PaddleOCR 云 API（异步任务模式）。
+ * PDF 文件解析：经同源代理 /api/ocr 调用飞桨 PaddleOCR 云 API（异步任务模式）。
+ * 浏览器直连 PaddleOCR 会因其不返回 CORS 头被拦，故全部走代理转发；
+ * 用户的 OCR Token 以 x-ocr-token 头发送，代理鉴权用云同步的 BANK_KEY。
  * 流程：上传 PDF → 轮询任务状态 → 下载 JSONL 结果 → 拼接 Markdown + 图片。
  */
 
 import { sha256 } from '@/utils/hash'
 import { fetchWithTimeout } from '@/utils/http'
+import { useSettingsStore } from '@/stores/settings'
 import type { ParsedImage } from './docx-images'
 
-const JOB_URL = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs'
+const JOB_PATH = '/api/ocr/jobs'
 const MODEL = 'PaddleOCR-VL-1.6'
+
+/** 代理鉴权头：BANK_KEY 决定能否用代理，x-ocr-token 是用户自己的 PaddleOCR Token */
+function ocrProxyHeaders(token: string): Record<string, string> {
+  const key = useSettingsStore().bankSync.key
+  return {
+    ...(key ? { Authorization: `Bearer ${key}` } : {}),
+    ...(token ? { 'x-ocr-token': token } : {}),
+  }
+}
 const POLL_INTERVAL = 5000
 const MAX_POLL_COUNT = 120 // 最多 10 分钟
 
@@ -34,6 +46,8 @@ export async function parsePdf(
   if (!token) {
     throw new Error('未配置 PaddleOCR Token，请在设置中填写')
   }
+  const settings = useSettingsStore()
+  if (!settings.loaded) await settings.load()
 
   const jobId = await submitJob(file, token)
   const jsonlUrl = await pollUntilDone(jobId, token, onProgress)
@@ -54,10 +68,10 @@ async function submitJob(file: File, token: string): Promise<string> {
   )
 
   const res = await fetchWithTimeout(
-    JOB_URL,
+    JOB_PATH,
     {
       method: 'POST',
-      headers: { Authorization: `bearer ${token}` },
+      headers: ocrProxyHeaders(token),
       body: form,
     },
     120000,
@@ -82,8 +96,8 @@ async function pollUntilDone(
   for (let i = 0; i < MAX_POLL_COUNT; i++) {
     await sleep(POLL_INTERVAL)
 
-    const res = await fetchWithTimeout(`${JOB_URL}/${jobId}`, {
-      headers: { Authorization: `bearer ${token}` },
+    const res = await fetchWithTimeout(`${JOB_PATH}/${jobId}`, {
+      headers: ocrProxyHeaders(token),
     })
     if (!res.ok) throw new Error(`OCR 状态查询失败 (${res.status})`)
 
@@ -114,7 +128,14 @@ async function pollUntilDone(
 }
 
 async function fetchResults(jsonlUrl: string): Promise<PdfParseResult> {
-  const res = await fetchWithTimeout(jsonlUrl, {}, 120000)
+  // 结果 JSONL 与图片直链均经代理下载（浏览器直连会被 CORS 拦），无需 OCR Token，只带代理鉴权
+  const proxyGet = (url: string, timeoutMs: number) =>
+    fetchWithTimeout(
+      `/api/ocr/result?url=${encodeURIComponent(url)}`,
+      { headers: ocrProxyHeaders('') },
+      timeoutMs,
+    )
+  const res = await proxyGet(jsonlUrl, 120000)
   if (!res.ok) throw new Error(`下载 OCR 结果失败 (${res.status})`)
 
   const text = await res.text()
@@ -160,7 +181,7 @@ async function fetchResults(jsonlUrl: string): Promise<PdfParseResult> {
 
           const idx = imgIdx++
           imgTasks.push(
-            fetchWithTimeout(imgUrl as string, {}, 60000)
+            proxyGet(imgUrl as string, 60000)
               .then(async (r) => {
                 if (!r.ok) return null
                 const blob = await r.blob()

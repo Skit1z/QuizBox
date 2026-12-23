@@ -1,3 +1,4 @@
+import type { Table } from 'dexie'
 import { db, isDeleted } from '@/db'
 import { useSettingsStore } from '@/stores/settings'
 import { debounce } from '@/utils/debounce'
@@ -6,6 +7,7 @@ import { sha256 } from '@/utils/hash'
 import type {
   SyncRecord,
   Question,
+  WrongItem,
   BankManifest,
   ShardEntry,
   MetaShard,
@@ -43,6 +45,12 @@ const MANIFEST_KEY = 'bank_manifest'
 const FORCE_SYNC_TOKEN_KEY = 'bank_force_sync_token'
 const FORCE_SYNC_ACK_KEY = 'bank_force_sync_ack'
 const SHARD_MAX_BYTES = 250 * 1024
+/** 墓碑保留期：超过该时长且已同步成功的软删记录不再导出上云，并从本地硬清除 */
+const TOMBSTONE_TTL_MS = 90 * 24 * 3600 * 1000
+/** 记录是否已超出保留期可被回收（deletedAt 为删除时间） */
+function isPurgeableTombstone(row: SyncRecord, now: number): boolean {
+  return isDeleted(row.deletedAt) && now - row.deletedAt > TOMBSTONE_TTL_MS
+}
 
 interface BankSnapshotMeta {
   exists?: boolean
@@ -65,8 +73,14 @@ let tieWinDirty = false
  * 本地胜出（返回 false）时由调用方登记 tieWinDirty 触发强制推送检测。
  */
 function isRemoteNewer(remote: SyncRecord, local: SyncRecord): boolean {
-  const rt = remote.updatedAt || 0
-  const lt = local.updatedAt || 0
+  // 时钟钳制：某台设备时钟拨快时其记录会带着未来时间戳永久压过其它设备
+  // 的正常编辑；比较前把两端时间戳钳到「本机现在 + 5 分钟」内，超出的
+  // 未来部分不参与胜负（源设备自身时钟错误期间的表现不保证，仅保证
+  // 正常时钟设备之间不被未来时间戳毒化）。存储值保持原样，避免与
+  // 服务端按原始内容算的分片哈希不一致。
+  const cap = Date.now() + 5 * 60 * 1000
+  const rt = Math.min(remote.updatedAt || 0, cap)
+  const lt = Math.min(local.updatedAt || 0, cap)
   if (rt !== lt) return rt > lt
   return JSON.stringify(remote) >= JSON.stringify(local)
 }
@@ -99,6 +113,10 @@ export interface BankSyncResult {
   shardsPulled?: number
   /** 推送的分片数 */
   shardsPushed?: number
+  /** 本轮上传的附件数（内容寻址同步，失败不影响 ok，仅下轮重试） */
+  attachmentsUploaded?: number
+  /** 本轮下载的附件数 */
+  attachmentsDownloaded?: number
 }
 
 async function readErrorMessage(res: Response): Promise<string> {
@@ -376,11 +394,20 @@ function isMetaChanged(local: BankManifest | null, remote: BankManifest): boolea
 // ----- 本地数据导出（按科目） -----
 
 async function exportMetaShard(forceSyncToken?: string): Promise<MetaShard> {
-  const [subjects, chapters] = await Promise.all([db.subjects.toArray(), db.chapters.toArray()])
+  const [subjects, chapters, wrongItems] = await Promise.all([
+    db.subjects.toArray(),
+    db.chapters.toArray(),
+    db.wrongBook.toArray(),
+  ])
+  const now = Date.now()
   const subjectMap: Record<string, any> = {}
-  for (const s of subjects) subjectMap[s.id] = s
+  // 与题目分片一致：超过保留期的墓碑不再上云，避免 meta 被死记录撑大；
+  // 本地由 purgeSyncedTombstones 在同步成功后硬清除
+  for (const s of subjects) if (!isPurgeableTombstone(s, now)) subjectMap[s.id] = s
   const chapterMap: Record<string, any> = {}
-  for (const c of chapters) chapterMap[c.id] = c
+  for (const c of chapters) if (!isPurgeableTombstone(c, now)) chapterMap[c.id] = c
+  const wrongBookMap: Record<string, any> = {}
+  for (const w of wrongItems) if (!isPurgeableTombstone(w, now)) wrongBookMap[w.id] = w
   // 管理员密码哈希随 meta 分片同步到云端，实现跨设备共享
   const { useAdminStore } = await import('@/stores/admin')
   const adminStore = useAdminStore()
@@ -393,6 +420,7 @@ async function exportMetaShard(forceSyncToken?: string): Promise<MetaShard> {
   return {
     subjects: subjectMap,
     chapters: chapterMap,
+    wrongBook: wrongBookMap,
     adminPwdHash: adminStore.getHash(),
     forceSyncToken: token,
   }
@@ -403,10 +431,10 @@ async function exportSubjectQuestions(subjectId: string): Promise<Record<string,
   const map: Record<string, any> = {}
   const now = Date.now()
   for (const q of rows) {
-    // 墓碑清理：删除标记超过 90 天的题目不再导出上云，避免分片被死记录撑大逼近 250KB。
+    // 墓碑清理：删除标记超过保留期（90 天）的题目不再导出上云，避免分片被死记录撑大逼近 250KB。
     // 代价：90 天未拉取过该删除的离线设备可能把存活副本重新推上云（复活）——
-    // 个人低频多设备场景可接受；本地 tombstone 本身保留，不影响本机判定。
-    if (isDeleted(q.deletedAt) && now - q.deletedAt > 90 * 24 * 3600 * 1000) continue
+    // 个人低频多设备场景可接受；本地 tombstone 同步成功后由 purgeSyncedTombstones 硬清除。
+    if (isPurgeableTombstone(q, now)) continue
     map[q.id] = q
   }
   return map
@@ -487,6 +515,28 @@ async function mergeMetaToLocal(
       pulled += toPut.length
     }
   }
+  // 错题本随 meta 同步（旧云端 meta 无 wrongBook 字段时按空处理，不清空本地）：
+  // 与 subjects/chapters 同为逐条 LWW
+  const rawWrongBook = meta.wrongBook ? Object.values(meta.wrongBook) : []
+  const wrongItems = rawWrongBook.filter(
+    (r): r is WrongItem => isValidSyncRow(r) && typeof (r as WrongItem).questionId === 'string',
+  )
+  if (wrongItems.length !== rawWrongBook.length) {
+    console.warn('[bank-sync] meta wrongBook 含不合法记录，已跳过坏行')
+  }
+  if (wrongItems.length) {
+    const existing = await db.wrongBook.bulkGet(wrongItems.map((w) => w.id))
+    const toPut = wrongItems.filter((r, i) => {
+      const ex = existing[i]
+      if (!ex || isRemoteNewer(r, ex)) return true
+      if ((r.updatedAt || 0) === (ex.updatedAt || 0)) tieWinDirty = true
+      return false
+    })
+    if (toPut.length) {
+      await db.wrongBook.bulkPut(toPut)
+      pulled += toPut.length
+    }
+  }
   // 云端权威：清理「别处已删、tombstone 已被清理」的孤儿题库。
   // 本地存活、但云端 meta 完全不存在的 subject：
   //   - updatedAt ≤ lastBankSyncAt 且曾出现在上轮云端 manifest → 判定远端已删 → 本地软删 + 级联
@@ -555,10 +605,11 @@ async function detectLocalChanges(
     deletePaths: [],
   }
 
-  // 检查 subjects/chapters 变更
-  const [changedSubjects, changedChapters] = await Promise.all([
+  // 检查 subjects/chapters/wrongBook 变更
+  const [changedSubjects, changedChapters, changedWrongBook] = await Promise.all([
     lastSync ? db.subjects.where('updatedAt').above(lastSync).toArray() : db.subjects.toArray(),
     lastSync ? db.chapters.where('updatedAt').above(lastSync).toArray() : db.chapters.toArray(),
+    lastSync ? db.wrongBook.where('updatedAt').above(lastSync).toArray() : db.wrongBook.toArray(),
   ])
 
   // 管理员密码哈希是否与云端不同（设/改密码后需推送）
@@ -569,7 +620,7 @@ async function detectLocalChanges(
   await adminStore.load()
   const adminChanged = adminStore.getHash() !== adminStore._remoteHash
 
-  if (changedSubjects.length || changedChapters.length || adminChanged) {
+  if (changedSubjects.length || changedChapters.length || changedWrongBook.length || adminChanged) {
     const exported = await exportMetaShard()
     // meta 回推抑制：pull 合并时远端记录保留远端 updatedAt，会再被水位判定为本地变更，
     // 无脑回推内容相同的 meta 会让服务端白抬 manifest 版本并诱发其它设备 409。
@@ -637,6 +688,125 @@ async function detectLocalChanges(
 }
 
 /**
+ * 本地墓碑硬清除：仅清除「删除时间 ≤ 本轮同步开始时间（syncUpperBound，
+ * 说明该删除已在本轮或更早的成功同步中传播）且超过保留期」的记录。
+ * 未同步成功的删除（pushError 时水位未推进、本函数不被调用）不会被清除，
+ * 避免删除意图还没上云就被本地抹掉、其它设备永远看不到删除。
+ */
+async function purgeSyncedTombstones(syncUpperBound: number): Promise<void> {
+  const cutoff = Date.now() - TOMBSTONE_TTL_MS
+  await Promise.all([
+    purgeTombstones(db.questions, cutoff, syncUpperBound),
+    purgeTombstones(db.subjects, cutoff, syncUpperBound),
+    purgeTombstones(db.chapters, cutoff, syncUpperBound),
+    purgeTombstones(db.wrongBook, cutoff, syncUpperBound),
+  ])
+}
+
+async function purgeTombstones<T extends SyncRecord & { id: string }>(
+  table: Table<T, string>,
+  cutoff: number,
+  syncUpperBound: number,
+): Promise<void> {
+  const rows = await table
+    .where('deletedAt')
+    .above(0)
+    .filter((r) => r.deletedAt <= cutoff && r.deletedAt <= syncUpperBound)
+    .toArray()
+  if (rows.length) await table.bulkDelete(rows.map((r) => r.id))
+}
+
+/** 单附件上限与服务端一致（Vercel 函数请求体上限约 4.5MB，留余量取 4MB），超限跳过不中断整轮 */
+const ATTACHMENT_MAX_BYTES = 4 * 1024 * 1024
+const ATTACHMENT_HASH_RE = /^[0-9a-f]{64}$/
+
+/**
+ * 附件图片同步：内容寻址（hash=内容 SHA-256）不需版本合并，按集合对账即可。
+ * 以上云端清单与本地引用集为双边输入：本地有且被存活题目引用 →
+ * 上传缺失项；远端有且被引用、本地缺失 → 下载并验哈希后入库。
+ * 未被引用的孤儿附件不上传也不下载。任何失败仅告警，
+ * 下轮同步按同样的集合对账重试，不吞题库同步结果。
+ */
+async function syncAttachments(): Promise<{ uploaded: number; downloaded: number }> {
+  let uploaded = 0
+  let downloaded = 0
+  try {
+    const listRes = await fetchWithTimeout('/api/attachments?list=1', {
+      headers: bankAuthHeaders(),
+    })
+    if (!listRes.ok) throw new Error(`附件清单拉取失败 (${listRes.status})`)
+    const data = (await listRes.json().catch(() => null)) as { hashes?: unknown } | null
+    const remoteHashes = new Set<string>(
+      Array.isArray(data?.hashes)
+        ? data.hashes.filter(
+            (h): h is string => typeof h === 'string' && ATTACHMENT_HASH_RE.test(h),
+          )
+        : [],
+    )
+    const referenced = new Set<string>()
+    await db.questions
+      .where('deletedAt')
+      .equals(0)
+      .each((q) => {
+        for (const h of q.attachments ?? []) referenced.add(h)
+      })
+    for (const hash of referenced) {
+      if (remoteHashes.has(hash) || !ATTACHMENT_HASH_RE.test(hash)) continue
+      const row = await db.attachments.get(hash)
+      if (!row) continue
+      if (row.blob.size > ATTACHMENT_MAX_BYTES) {
+        console.warn(`[bank-sync] 附件 ${hash} 超过 4MB 上限，跳过上传（跨设备将缺图）`)
+        continue
+      }
+      const res = await fetchWithTimeout(
+        `/api/attachments?hash=${hash}`,
+        {
+          method: 'POST',
+          headers: {
+            ...bankAuthHeaders(),
+            'Content-Type': row.blob.type || 'application/octet-stream',
+          },
+          body: row.blob,
+        },
+        60000,
+      )
+      if (!res.ok) throw new Error(`附件上传失败 (${res.status})`)
+      remoteHashes.add(hash)
+      uploaded++
+    }
+    for (const hash of referenced) {
+      if (!remoteHashes.has(hash) || !ATTACHMENT_HASH_RE.test(hash)) continue
+      if (await db.attachments.get(hash)) continue
+      const res = await fetchWithTimeout(
+        `/api/attachments?hash=${hash}`,
+        {
+          headers: bankAuthHeaders(),
+        },
+        60000,
+      )
+      if (!res.ok) {
+        console.warn(`[bank-sync] 附件下载失败 ${hash} (${res.status})，下轮重试`)
+        continue
+      }
+      const blob = await res.blob()
+      if (blob.size > ATTACHMENT_MAX_BYTES) {
+        console.warn(`[bank-sync] 附件 ${hash} 超过 4MB 上限，跳过下载`)
+        continue
+      }
+      if ((await sha256(blob)) !== hash) {
+        console.warn(`[bank-sync] 附件 ${hash} 哈希校验失败，已丢弃`)
+        continue
+      }
+      await db.attachments.put({ hash, blob, size: blob.size })
+      downloaded++
+    }
+  } catch (e) {
+    console.warn('[bank-sync] attachment sync failed', e)
+  }
+  return { uploaded, downloaded }
+}
+
+/**
  * 云端题库同步：哈希增量同步。
  * 1. 拉取远端 manifest（~1 KB）
  * 2. 对比本地缓存 manifest，仅拉取哈希变化的分片
@@ -683,12 +853,15 @@ export async function syncBank(): Promise<BankSyncResult> {
           })
           await saveLocalManifest(newManifest)
           await db.syncMeta.put({ key: 'lastBankSyncAt', value: String(syncUpperBound) })
+          const att = await syncAttachments()
           return {
             pulled,
             pushed: changes.shards.length,
             ok: true,
             shardsPulled,
             shardsPushed: changes.shards.length,
+            attachmentsUploaded: att.uploaded,
+            attachmentsDownloaded: att.downloaded,
           }
         }
         // 本地也无数据：无需推送
@@ -743,6 +916,7 @@ export async function syncBank(): Promise<BankSyncResult> {
           db.subjects.where('updatedAt').above(lastSync).count(),
           db.chapters.where('updatedAt').above(lastSync).count(),
           db.questions.where('updatedAt').above(lastSync).count(),
+          db.wrongBook.where('updatedAt').above(lastSync).count(),
         ]).then((cs) => cs.some((c) => c > 0)))
 
       let pushed = 0
@@ -794,11 +968,15 @@ export async function syncBank(): Promise<BankSyncResult> {
       await saveLocalManifest(remoteManifest)
       if (!pushError) {
         await db.syncMeta.put({ key: 'lastBankSyncAt', value: String(syncUpperBound) })
+        await purgeSyncedTombstones(syncUpperBound).catch((e) =>
+          console.warn('[bank-sync] tombstone purge failed', e),
+        )
       }
       if (forceSyncToken) {
         await db.syncMeta.put({ key: FORCE_SYNC_ACK_KEY, value: forceSyncToken })
       }
 
+      const att = await syncAttachments()
       return {
         pulled,
         pushed,
@@ -806,6 +984,8 @@ export async function syncBank(): Promise<BankSyncResult> {
         error: pushError || undefined,
         shardsPulled,
         shardsPushed,
+        attachmentsUploaded: att.uploaded,
+        attachmentsDownloaded: att.downloaded,
       }
     } catch (e: any) {
       pushFailed = true

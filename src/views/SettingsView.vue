@@ -380,18 +380,23 @@ async function testOcr() {
   ocrTesting.value = true
   ocrResult.value = null
   try {
-    // 用 jobs 接口做一个空的 GET 请求验证 Token 有效性
+    // 经同源代理验证（浏览器直连 PaddleOCR 会被 CORS 拦）：代理用云同步密钥鉴权，
+    // x-ocr-token 转交用户 Token；401 多为云同步密钥未配置/不一致
+    const bankKey = settings.bankSync.key
     const res = await fetchWithTimeout(
-      'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs',
+      '/api/ocr/jobs',
       {
-        headers: { Authorization: `bearer ${tk}` },
+        headers: {
+          ...(bankKey ? { Authorization: `Bearer ${bankKey}` } : {}),
+          'x-ocr-token': tk,
+        },
       },
       15000,
     )
     if (res.ok || res.status === 404) {
       ocrResult.value = { type: 'success', msg: 'Token 验证通过' }
     } else if (res.status === 401 || res.status === 403) {
-      ocrResult.value = { type: 'error', msg: 'Token 无效或已过期' }
+      ocrResult.value = { type: 'error', msg: '未授权：检查云同步密钥配置，或 Token 已过期' }
     } else {
       ocrResult.value = { type: 'error', msg: `服务返回 ${res.status}` }
     }
